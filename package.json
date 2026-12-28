@@ -13,7 +13,8 @@
     "typecheck": "pnpm --recursive --fail-if-no-match --sort run typecheck",
     "test:types": "tsc --noEmit --project tsconfig.tests.json",
     "test": "vitest run",
-    "check": "pnpm format:check && pnpm lint && pnpm build && pnpm typecheck && pnpm test:types && pnpm test"
+    "check": "pnpm format:check && pnpm lint && pnpm build && pnpm typecheck && pnpm test:types && pnpm test",
+    "replay:a2": "pnpm --filter @urgency/meeting-replay build && node packages/meeting-replay/dist/cli.js"
   },
   "devDependencies": {
     "eslint": "9.39.1",
