@@ -21,6 +21,9 @@ function observations(): ScenarioObservation[] {
       scenarioId: 'silence-01',
       outcome: 'silent',
       currentCardCount: 0,
+      promptCount: 0,
+      zeroPromptsThroughout: true,
+      explicitFocusHit: false,
       focusChangedDuringUserSpeech: false,
       duplicateCurrentCard: false,
       sameCardContinuation: false,
@@ -30,6 +33,9 @@ function observations(): ScenarioObservation[] {
       scenarioId: 'silence-02',
       outcome: 'silent',
       currentCardCount: 0,
+      promptCount: 0,
+      zeroPromptsThroughout: true,
+      explicitFocusHit: false,
       focusChangedDuringUserSpeech: false,
       duplicateCurrentCard: false,
       sameCardContinuation: false,
@@ -39,6 +45,9 @@ function observations(): ScenarioObservation[] {
       scenarioId: 'silence-03',
       outcome: 'silent',
       currentCardCount: 0,
+      promptCount: 0,
+      zeroPromptsThroughout: true,
+      explicitFocusHit: false,
       focusChangedDuringUserSpeech: false,
       duplicateCurrentCard: false,
       sameCardContinuation: false,
@@ -48,6 +57,9 @@ function observations(): ScenarioObservation[] {
       scenarioId: 'explicit-01',
       outcome: 'single-focus',
       currentCardCount: 1,
+      promptCount: 1,
+      zeroPromptsThroughout: false,
+      explicitFocusHit: true,
       focusChangedDuringUserSpeech: false,
       duplicateCurrentCard: false,
       sameCardContinuation: false,
@@ -57,6 +69,9 @@ function observations(): ScenarioObservation[] {
       scenarioId: 'explicit-02',
       outcome: 'single-focus',
       currentCardCount: 1,
+      promptCount: 1,
+      zeroPromptsThroughout: false,
+      explicitFocusHit: true,
       focusChangedDuringUserSpeech: false,
       duplicateCurrentCard: false,
       sameCardContinuation: false,
@@ -66,6 +81,9 @@ function observations(): ScenarioObservation[] {
       scenarioId: 'explicit-03',
       outcome: 'single-focus',
       currentCardCount: 1,
+      promptCount: 1,
+      zeroPromptsThroughout: false,
+      explicitFocusHit: true,
       focusChangedDuringUserSpeech: false,
       duplicateCurrentCard: false,
       sameCardContinuation: false,
@@ -75,6 +93,9 @@ function observations(): ScenarioObservation[] {
       scenarioId: 'continuation-01',
       outcome: 'same-card-continuation',
       currentCardCount: 1,
+      promptCount: 1,
+      zeroPromptsThroughout: false,
+      explicitFocusHit: true,
       focusChangedDuringUserSpeech: false,
       duplicateCurrentCard: false,
       sameCardContinuation: true,
@@ -84,6 +105,9 @@ function observations(): ScenarioObservation[] {
       scenarioId: 'continuation-02',
       outcome: 'same-card-continuation',
       currentCardCount: 1,
+      promptCount: 1,
+      zeroPromptsThroughout: false,
+      explicitFocusHit: true,
       focusChangedDuringUserSpeech: false,
       duplicateCurrentCard: false,
       sameCardContinuation: true,
@@ -93,6 +117,9 @@ function observations(): ScenarioObservation[] {
       scenarioId: 'conflict-01',
       outcome: 'conflict-clarification',
       currentCardCount: 1,
+      promptCount: 1,
+      zeroPromptsThroughout: false,
+      explicitFocusHit: true,
       focusChangedDuringUserSpeech: false,
       duplicateCurrentCard: false,
       sameCardContinuation: false,
@@ -102,6 +129,9 @@ function observations(): ScenarioObservation[] {
       scenarioId: 'duplicate-late-01',
       outcome: 'duplicate-late-safe',
       currentCardCount: 1,
+      promptCount: 1,
+      zeroPromptsThroughout: false,
+      explicitFocusHit: true,
       focusChangedDuringUserSpeech: false,
       duplicateCurrentCard: false,
       sameCardContinuation: false,
@@ -114,8 +144,12 @@ function reviews(rejectScenarioId?: string): ReviewerAssessment[] {
   return evaluationScenarios
     .filter(({ expected }) => expected.qualityReviewRequired)
     .flatMap(({ input }) =>
-      ['reviewer-a', 'reviewer-b'].map((reviewerId) => ({
+      [
+        ['A', 'reviewer-a'],
+        ['B', 'reviewer-b'],
+      ].map(([reviewerSlot, reviewerId]) => ({
         scenarioId: input.scenarioId,
+        reviewerSlot: reviewerSlot as 'A' | 'B',
         reviewerId,
         criteria: {
           specific: input.scenarioId !== rejectScenarioId,
@@ -215,6 +249,26 @@ describe('@urgency/meeting-evaluation', () => {
     );
   });
 
+  it('rejects evidence that omits the independent focus or silence fields', () => {
+    const missingField = structuredClone(evidence());
+    const explicitObservation = missingField.observations.find(
+      ({ scenarioId }) => scenarioId === 'explicit-01',
+    ) as Record<string, unknown> | undefined;
+    if (explicitObservation !== undefined) delete explicitObservation.explicitFocusHit;
+    expect(() => validateEvidence(missingField)).toThrowError(
+      new EvaluationInputError('invalid-evidence'),
+    );
+
+    const missingSilenceField = structuredClone(evidence());
+    const silenceObservation = missingSilenceField.observations.find(
+      ({ scenarioId }) => scenarioId === 'silence-01',
+    ) as Record<string, unknown> | undefined;
+    if (silenceObservation !== undefined) delete silenceObservation.zeroPromptsThroughout;
+    expect(() => validateEvidence(missingSilenceField)).toThrowError(
+      new EvaluationInputError('invalid-evidence'),
+    );
+  });
+
   it('keeps A1 schema validation separate from cross-event duplicate semantics', () => {
     const duplicateInput = evaluationScenarios.find(
       ({ input }) => input.scenarioId === 'duplicate-late-01',
@@ -270,6 +324,26 @@ describe('@urgency/meeting-evaluation', () => {
     expect(result.vetoes).toEqual([{ scenarioId: 'explicit-01', code: 'fabricated-fact' }]);
   });
 
+  it('requires independent explicit-hit and full-silence observations beyond card counts', () => {
+    const actual = observations();
+    const explicit = actual.find(({ scenarioId }) => scenarioId === 'explicit-01');
+    const silent = actual.find(({ scenarioId }) => scenarioId === 'silence-01');
+    if (explicit !== undefined) explicit.explicitFocusHit = false;
+    if (silent !== undefined) {
+      silent.promptCount = 1;
+      silent.zeroPromptsThroughout = false;
+    }
+    const result = measureEvidence(
+      evaluationScenarios,
+      evidence({ observations: actual, reviews: reviews() }),
+    );
+    expect(result.status).toBe('evaluated');
+    expect(result.outcome).toBe('fails-threshold');
+    expect(result.behaviorMismatchIds).toEqual(
+      expect.arrayContaining(['explicit-01', 'silence-01']),
+    );
+  });
+
   it('rejects duplicate observation IDs, duplicate reviewer IDs and unknown evidence versions', () => {
     const repeatedObservation = observations();
     const firstObservation = repeatedObservation[0];
@@ -292,10 +366,11 @@ describe('@urgency/meeting-evaluation', () => {
   });
 
   it('rejects reviews for silent scenarios and a third reviewer for one output', () => {
-    const invalidSilentReview = [
+    const invalidSilentReview: ReviewerAssessment[] = [
       ...reviews(),
       {
         scenarioId: 'silence-01',
+        reviewerSlot: 'A',
         reviewerId: 'reviewer-a',
         criteria: { specific: true, evidenceBased: true, naturalToSay: true },
         vetoes: [],
@@ -305,10 +380,11 @@ describe('@urgency/meeting-evaluation', () => {
       measureEvidence(evaluationScenarios, evidence({ reviews: invalidSilentReview })),
     ).toThrowError(new EvaluationInputError('review-for-non-output'));
 
-    const thirdReviewer = [
+    const thirdReviewer: ReviewerAssessment[] = [
       ...reviews(),
       {
         scenarioId: 'explicit-01',
+        reviewerSlot: 'A',
         reviewerId: 'reviewer-c',
         criteria: { specific: true, evidenceBased: true, naturalToSay: true },
         vetoes: [],
@@ -316,7 +392,32 @@ describe('@urgency/meeting-evaluation', () => {
     ];
     expect(() =>
       measureEvidence(evaluationScenarios, evidence({ reviews: thirdReviewer })),
-    ).toThrowError(new EvaluationInputError('too-many-reviews'));
+    ).toThrowError(new EvaluationInputError('duplicate-reviewer-slot'));
+  });
+
+  it('rejects reviewer IDs with surrounding whitespace and repeated reviewer slots', () => {
+    const whitespace = reviews();
+    const first = whitespace[0];
+    if (first !== undefined) first.reviewerId = ' reviewer-a';
+    expect(() => validateEvidence(evidence({ reviews: whitespace }))).toThrowError(
+      new EvaluationInputError('invalid-evidence'),
+    );
+
+    const repeatedSlot = reviews();
+    const second = repeatedSlot[1];
+    if (second !== undefined) second.reviewerSlot = 'A';
+    expect(() =>
+      measureEvidence(evaluationScenarios, evidence({ reviews: repeatedSlot })),
+    ).toThrowError(new EvaluationInputError('duplicate-reviewer-slot'));
+  });
+
+  it('retains external runner evidence metadata in the report', () => {
+    const report = buildReport(evidence());
+    expect(report.evidence).toEqual({
+      runId: 'test-evidence-run',
+      runnerId: 'test-runner',
+      observedAt: '2026-01-01T00:10:00.000Z',
+    });
   });
 
   it('serializes the same fixture-only report byte-for-byte on repeated runs', () => {

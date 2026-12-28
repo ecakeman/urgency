@@ -23,6 +23,11 @@ type ReviewField = {
 export type EvaluationReport = {
   evaluationFormatVersion: typeof EVALUATION_FORMAT_VERSION;
   fixtureVersion: typeof FIXTURE_VERSION;
+  evidence: {
+    runId: string;
+    runnerId: string;
+    observedAt: string;
+  } | null;
   scenarios: {
     scenarioId: string;
     category: FixtureInput['category'];
@@ -58,6 +63,14 @@ export function buildReport(evidenceValue?: unknown): EvaluationReport {
   return {
     evaluationFormatVersion: EVALUATION_FORMAT_VERSION,
     fixtureVersion: FIXTURE_VERSION,
+    evidence:
+      evidence === undefined
+        ? null
+        : {
+            runId: evidence.runId,
+            runnerId: evidence.runnerId,
+            observedAt: evidence.observedAt,
+          },
     scenarios: scenarios.map(({ input, expected }) => {
       const observation = observations.get(input.scenarioId);
       const reviewRecords = sortedReviews(reviews.get(input.scenarioId) ?? []);

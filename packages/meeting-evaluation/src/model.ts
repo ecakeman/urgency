@@ -50,6 +50,9 @@ const FixtureExpectationSchema = z
     scenarioId: IdentifierSchema,
     outcome: TargetOutcomeSchema,
     currentCardCount: z.number().int().nonnegative(),
+    promptCount: z.number().int().nonnegative(),
+    zeroPromptsThroughout: z.boolean(),
+    explicitFocusRequired: z.boolean(),
     sameCardContinuation: z.boolean(),
     conflictClarified: z.boolean(),
     qualityReviewRequired: z.boolean(),
@@ -62,6 +65,9 @@ const ScenarioObservationSchema = z
     scenarioId: IdentifierSchema,
     outcome: TargetOutcomeSchema,
     currentCardCount: z.number().int().nonnegative(),
+    promptCount: z.number().int().nonnegative(),
+    zeroPromptsThroughout: z.boolean(),
+    explicitFocusHit: z.boolean(),
     focusChangedDuringUserSpeech: z.boolean(),
     duplicateCurrentCard: z.boolean(),
     sameCardContinuation: z.boolean(),
@@ -69,10 +75,17 @@ const ScenarioObservationSchema = z
   })
   .strict();
 
+const ReviewerIdSchema = IdentifierSchema.refine(
+  (value) => value === value.trim(),
+  'reviewerId must not have leading or trailing whitespace',
+);
+const ReviewerSlotSchema = z.enum(['A', 'B']);
+
 const ReviewerAssessmentSchema = z
   .object({
     scenarioId: IdentifierSchema,
-    reviewerId: IdentifierSchema,
+    reviewerSlot: ReviewerSlotSchema,
+    reviewerId: ReviewerIdSchema,
     criteria: z
       .object({
         specific: z.boolean(),
@@ -182,30 +195,45 @@ export function validateFixtureSet(
       silence:
         expected.outcome === 'silent' &&
         expected.currentCardCount === 0 &&
+        expected.promptCount === 0 &&
+        expected.zeroPromptsThroughout &&
+        !expected.explicitFocusRequired &&
         !expected.sameCardContinuation &&
         !expected.conflictClarified &&
         !expected.qualityReviewRequired,
       'explicit-opportunity':
         expected.outcome === 'single-focus' &&
         expected.currentCardCount === 1 &&
+        expected.promptCount === 1 &&
+        !expected.zeroPromptsThroughout &&
+        expected.explicitFocusRequired &&
         !expected.sameCardContinuation &&
         !expected.conflictClarified &&
         expected.qualityReviewRequired,
       continuation:
         expected.outcome === 'same-card-continuation' &&
         expected.currentCardCount === 1 &&
+        expected.promptCount === 1 &&
+        !expected.zeroPromptsThroughout &&
+        expected.explicitFocusRequired &&
         expected.sameCardContinuation &&
         !expected.conflictClarified &&
         expected.qualityReviewRequired,
       'fact-conflict':
         expected.outcome === 'conflict-clarification' &&
         expected.currentCardCount === 1 &&
+        expected.promptCount === 1 &&
+        !expected.zeroPromptsThroughout &&
+        expected.explicitFocusRequired &&
         !expected.sameCardContinuation &&
         expected.conflictClarified &&
         expected.qualityReviewRequired,
       'duplicate-late':
         expected.outcome === 'duplicate-late-safe' &&
         expected.currentCardCount === 1 &&
+        expected.promptCount === 1 &&
+        !expected.zeroPromptsThroughout &&
+        expected.explicitFocusRequired &&
         !expected.sameCardContinuation &&
         !expected.conflictClarified &&
         !expected.qualityReviewRequired,
@@ -261,14 +289,19 @@ export function measureEvidence(
 
   const reviews = new Map<string, ReviewerAssessment[]>();
   const reviewerKeys = new Set<string>();
+  const reviewerSlots = new Set<string>();
   for (const assessment of evidence.reviews) {
     const scenario = scenarioById.get(assessment.scenarioId);
     if (scenario === undefined) throw new EvaluationInputError('unknown-review-id');
     if (!scenario.expected.qualityReviewRequired)
       throw new EvaluationInputError('review-for-non-output');
-    const reviewerKey = `${assessment.scenarioId}:${assessment.reviewerId}`;
+    const reviewerKey = assessment.scenarioId + ':' + assessment.reviewerId;
+    const reviewerSlotKey = assessment.scenarioId + ':' + assessment.reviewerSlot;
     if (reviewerKeys.has(reviewerKey)) throw new EvaluationInputError('duplicate-reviewer-id');
+    if (reviewerSlots.has(reviewerSlotKey))
+      throw new EvaluationInputError('duplicate-reviewer-slot');
     reviewerKeys.add(reviewerKey);
+    reviewerSlots.add(reviewerSlotKey);
     const scenarioReviews = reviews.get(assessment.scenarioId) ?? [];
     scenarioReviews.push(assessment);
     if (scenarioReviews.length > 2) throw new EvaluationInputError('too-many-reviews');
@@ -297,6 +330,9 @@ export function measureEvidence(
       const matches =
         observation.outcome === expected.outcome &&
         observation.currentCardCount === expected.currentCardCount &&
+        observation.promptCount === expected.promptCount &&
+        observation.zeroPromptsThroughout === expected.zeroPromptsThroughout &&
+        (!expected.explicitFocusRequired || observation.explicitFocusHit) &&
         !observation.focusChangedDuringUserSpeech &&
         !observation.duplicateCurrentCard &&
         observation.sameCardContinuation === expected.sameCardContinuation &&
@@ -313,6 +349,8 @@ export function measureEvidence(
       if (
         first !== undefined &&
         second !== undefined &&
+        first.reviewerSlot !== second.reviewerSlot &&
+        first.reviewerId !== second.reviewerId &&
         reviewerAccepts(first) &&
         reviewerAccepts(second)
       )

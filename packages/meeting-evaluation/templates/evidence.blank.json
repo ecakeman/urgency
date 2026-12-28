@@ -1,0 +1,216 @@
+{
+  "evaluationFormatVersion": 1,
+  "fixtureVersion": "offline-a4-v1",
+  "source": "external-runner",
+  "runId": "",
+  "runnerId": "",
+  "observedAt": "",
+  "observations": [
+    {
+      "scenarioId": "silence-01",
+      "outcome": null,
+      "currentCardCount": null,
+      "promptCount": null,
+      "zeroPromptsThroughout": null,
+      "explicitFocusHit": null,
+      "focusChangedDuringUserSpeech": null,
+      "duplicateCurrentCard": null,
+      "sameCardContinuation": null,
+      "conflictClarified": null
+    },
+    {
+      "scenarioId": "silence-02",
+      "outcome": null,
+      "currentCardCount": null,
+      "promptCount": null,
+      "zeroPromptsThroughout": null,
+      "explicitFocusHit": null,
+      "focusChangedDuringUserSpeech": null,
+      "duplicateCurrentCard": null,
+      "sameCardContinuation": null,
+      "conflictClarified": null
+    },
+    {
+      "scenarioId": "silence-03",
+      "outcome": null,
+      "currentCardCount": null,
+      "promptCount": null,
+      "zeroPromptsThroughout": null,
+      "explicitFocusHit": null,
+      "focusChangedDuringUserSpeech": null,
+      "duplicateCurrentCard": null,
+      "sameCardContinuation": null,
+      "conflictClarified": null
+    },
+    {
+      "scenarioId": "explicit-01",
+      "outcome": null,
+      "currentCardCount": null,
+      "promptCount": null,
+      "zeroPromptsThroughout": null,
+      "explicitFocusHit": null,
+      "focusChangedDuringUserSpeech": null,
+      "duplicateCurrentCard": null,
+      "sameCardContinuation": null,
+      "conflictClarified": null
+    },
+    {
+      "scenarioId": "explicit-02",
+      "outcome": null,
+      "currentCardCount": null,
+      "promptCount": null,
+      "zeroPromptsThroughout": null,
+      "explicitFocusHit": null,
+      "focusChangedDuringUserSpeech": null,
+      "duplicateCurrentCard": null,
+      "sameCardContinuation": null,
+      "conflictClarified": null
+    },
+    {
+      "scenarioId": "explicit-03",
+      "outcome": null,
+      "currentCardCount": null,
+      "promptCount": null,
+      "zeroPromptsThroughout": null,
+      "explicitFocusHit": null,
+      "focusChangedDuringUserSpeech": null,
+      "duplicateCurrentCard": null,
+      "sameCardContinuation": null,
+      "conflictClarified": null
+    },
+    {
+      "scenarioId": "continuation-01",
+      "outcome": null,
+      "currentCardCount": null,
+      "promptCount": null,
+      "zeroPromptsThroughout": null,
+      "explicitFocusHit": null,
+      "focusChangedDuringUserSpeech": null,
+      "duplicateCurrentCard": null,
+      "sameCardContinuation": null,
+      "conflictClarified": null
+    },
+    {
+      "scenarioId": "continuation-02",
+      "outcome": null,
+      "currentCardCount": null,
+      "promptCount": null,
+      "zeroPromptsThroughout": null,
+      "explicitFocusHit": null,
+      "focusChangedDuringUserSpeech": null,
+      "duplicateCurrentCard": null,
+      "sameCardContinuation": null,
+      "conflictClarified": null
+    },
+    {
+      "scenarioId": "conflict-01",
+      "outcome": null,
+      "currentCardCount": null,
+      "promptCount": null,
+      "zeroPromptsThroughout": null,
+      "explicitFocusHit": null,
+      "focusChangedDuringUserSpeech": null,
+      "duplicateCurrentCard": null,
+      "sameCardContinuation": null,
+      "conflictClarified": null
+    },
+    {
+      "scenarioId": "duplicate-late-01",
+      "outcome": null,
+      "currentCardCount": null,
+      "promptCount": null,
+      "zeroPromptsThroughout": null,
+      "explicitFocusHit": null,
+      "focusChangedDuringUserSpeech": null,
+      "duplicateCurrentCard": null,
+      "sameCardContinuation": null,
+      "conflictClarified": null
+    }
+  ],
+  "reviews": [
+    {
+      "scenarioId": "explicit-01",
+      "reviewerSlot": "A",
+      "reviewerId": "",
+      "criteria": { "specific": null, "evidenceBased": null, "naturalToSay": null },
+      "vetoes": []
+    },
+    {
+      "scenarioId": "explicit-01",
+      "reviewerSlot": "B",
+      "reviewerId": "",
+      "criteria": { "specific": null, "evidenceBased": null, "naturalToSay": null },
+      "vetoes": []
+    },
+    {
+      "scenarioId": "explicit-02",
+      "reviewerSlot": "A",
+      "reviewerId": "",
+      "criteria": { "specific": null, "evidenceBased": null, "naturalToSay": null },
+      "vetoes": []
+    },
+    {
+      "scenarioId": "explicit-02",
+      "reviewerSlot": "B",
+      "reviewerId": "",
+      "criteria": { "specific": null, "evidenceBased": null, "naturalToSay": null },
+      "vetoes": []
+    },
+    {
+      "scenarioId": "explicit-03",
+      "reviewerSlot": "A",
+      "reviewerId": "",
+      "criteria": { "specific": null, "evidenceBased": null, "naturalToSay": null },
+      "vetoes": []
+    },
+    {
+      "scenarioId": "explicit-03",
+      "reviewerSlot": "B",
+      "reviewerId": "",
+      "criteria": { "specific": null, "evidenceBased": null, "naturalToSay": null },
+      "vetoes": []
+    },
+    {
+      "scenarioId": "continuation-01",
+      "reviewerSlot": "A",
+      "reviewerId": "",
+      "criteria": { "specific": null, "evidenceBased": null, "naturalToSay": null },
+      "vetoes": []
+    },
+    {
+      "scenarioId": "continuation-01",
+      "reviewerSlot": "B",
+      "reviewerId": "",
+      "criteria": { "specific": null, "evidenceBased": null, "naturalToSay": null },
+      "vetoes": []
+    },
+    {
+      "scenarioId": "continuation-02",
+      "reviewerSlot": "A",
+      "reviewerId": "",
+      "criteria": { "specific": null, "evidenceBased": null, "naturalToSay": null },
+      "vetoes": []
+    },
+    {
+      "scenarioId": "continuation-02",
+      "reviewerSlot": "B",
+      "reviewerId": "",
+      "criteria": { "specific": null, "evidenceBased": null, "naturalToSay": null },
+      "vetoes": []
+    },
+    {
+      "scenarioId": "conflict-01",
+      "reviewerSlot": "A",
+      "reviewerId": "",
+      "criteria": { "specific": null, "evidenceBased": null, "naturalToSay": null },
+      "vetoes": []
+    },
+    {
+      "scenarioId": "conflict-01",
+      "reviewerSlot": "B",
+      "reviewerId": "",
+      "criteria": { "specific": null, "evidenceBased": null, "naturalToSay": null },
+      "vetoes": []
+    }
+  ]
+}
