@@ -9,4 +9,4 @@ export type {
   ReplayStepStatus,
   ReplayTraceEntry,
   ReplayTrigger,
-} from './processor.js';
+} from './types.js';
