@@ -549,7 +549,7 @@ export class SessionStore {
     this.assertReady();
     const usage = parseInput(UsageOutboxInputSchema, input, 'usage outbox entry');
     const entry = UsageOutboxEntrySchema.parse({ ...usage, sendStatus: 'pending' });
-    this.transaction(() => {
+    return this.transaction(() => {
       const existing = this.database
         .prepare(
           `SELECT lease_id, usage_json, created_at FROM usage_outbox
@@ -558,14 +558,10 @@ export class SessionStore {
         .get(entry.operationId) as SqlRow | undefined;
       const usageJson = canonicalJson(entry.usage);
       if (existing !== undefined) {
-        if (
-          existing.lease_id !== entry.leaseId ||
-          existing.usage_json !== usageJson ||
-          existing.created_at !== entry.createdAt
-        ) {
+        if (existing.lease_id !== entry.leaseId || existing.usage_json !== usageJson) {
           throw new SessionStoreError('conflict', 'Operation ID already has different usage');
         }
-        return;
+        return { ...entry, createdAt: String(existing.created_at) };
       }
       this.database
         .prepare(
@@ -574,8 +570,8 @@ export class SessionStore {
            VALUES (?, ?, ?, ?, 'pending')`,
         )
         .run(entry.operationId, entry.leaseId, usageJson, entry.createdAt);
+      return entry;
     });
-    return entry;
   }
 
   listUsageOutbox(): UsageOutboxEntry[] {

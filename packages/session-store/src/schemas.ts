@@ -91,11 +91,10 @@ export const MeetingSummarySchema = z
   .strict();
 export type MeetingSummary = z.infer<typeof MeetingSummarySchema>;
 
-const UsageMetricsSchema = z
+const TokenUsageMetricsSchema = z
   .object({
     inputTokens: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
     outputTokens: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
-    audioSeconds: z.number().finite().nonnegative().optional(),
   })
   .strict()
   .refine(
@@ -103,8 +102,16 @@ const UsageMetricsSchema = z
       const values = Object.values(usage);
       return values.length > 0 && values.every((value) => value !== undefined);
     },
-    { message: 'Usage must contain at least one defined final metric' },
+    { message: 'Token usage must contain at least one defined final metric' },
   );
+
+const AudioDurationUsageSchema = z
+  .object({
+    audioSeconds: z.number().finite().nonnegative(),
+  })
+  .strict();
+
+const UsageMetricsSchema = z.union([TokenUsageMetricsSchema, AudioDurationUsageSchema]);
 
 export const UsageOutboxInputSchema = z
   .object({

@@ -651,4 +651,61 @@ describe('synthetic local session store', () => {
     expect(store.confirmUsageReported(valid.operationId)).toBe(false);
     expect(store.listUsageOutbox()).toEqual([]);
   });
+
+  it('keeps the first outbox record when the same usage is replayed with a later timestamp', () => {
+    const store = openStore();
+    const first = {
+      operationId: 'synthetic-operation-replay',
+      leaseId: 'synthetic-lease-replay',
+      usage: { inputTokens: 12, outputTokens: 3 },
+      createdAt: laterAt,
+    };
+    const saved = { ...first, sendStatus: 'pending' as const };
+    expect(store.recordUsageOutbox(first)).toEqual(saved);
+    store.close();
+
+    const reopened = openStore();
+    const laterRetry = { ...first, createdAt: '2026-01-05T09:00:13.000Z' };
+    expect(reopened.recordUsageOutbox(laterRetry)).toEqual(saved);
+    expect(reopened.listUsageOutbox()).toEqual([saved]);
+
+    expect(() =>
+      reopened.recordUsageOutbox({
+        ...laterRetry,
+        usage: { inputTokens: 13, outputTokens: 3 },
+      }),
+    ).toThrow(SessionStoreError);
+    expect(() =>
+      reopened.recordUsageOutbox({ ...laterRetry, leaseId: 'synthetic-lease-other' }),
+    ).toThrow(SessionStoreError);
+    expect(reopened.listUsageOutbox()).toEqual([saved]);
+  });
+
+  it('rejects mixed token and audio-duration metrics without persisting an outbox row', () => {
+    const store = openStore();
+    const mixed = {
+      operationId: 'synthetic-operation-mixed-usage',
+      leaseId: 'synthetic-lease-mixed-usage',
+      usage: { inputTokens: 1, audioSeconds: 1 },
+      createdAt: laterAt,
+    };
+    expect(() => store.recordUsageOutbox(mixed)).toThrow(SessionStoreError);
+    store.close();
+
+    const reopened = openStore();
+    expect(reopened.listUsageOutbox()).toEqual([]);
+    const zeroDuration = {
+      operationId: 'synthetic-operation-zero-duration',
+      leaseId: 'synthetic-lease-zero-duration',
+      usage: { audioSeconds: 0 },
+      createdAt: laterAt,
+    };
+    expect(reopened.recordUsageOutbox(zeroDuration)).toEqual({
+      ...zeroDuration,
+      sendStatus: 'pending',
+    });
+    reopened.close();
+    const verified = openStore();
+    expect(verified.listUsageOutbox()).toEqual([{ ...zeroDuration, sendStatus: 'pending' }]);
+  });
 });
