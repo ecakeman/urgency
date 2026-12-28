@@ -58,7 +58,7 @@ function validateRoutes(
   });
 }
 
-function sessionRouteEvent(type: 'session.started' | 'session.resumed') {
+function sessionRouteEvent<const Type extends 'session.started' | 'session.resumed'>(type: Type) {
   return z
     .object({
       ...EventEnvelopeFields,
@@ -100,22 +100,38 @@ const MicrophoneSpeechStartedEventSchema = z
   })
   .strict();
 
-function asrTranscriptEvent(type: 'asr.utterance.partial' | 'asr.utterance.final') {
-  return z
-    .object({
-      ...EventEnvelopeFields,
-      type: z.literal(type),
-      inputRoute: InputRouteSchema,
-      taskId: IdentifierSchema,
-      taskRotationGeneration: GenerationSchema,
-      utteranceId: IdentifierSchema,
-      revision: PositiveRevisionSchema,
-      text: NonBlankTextSchema,
-    })
-    .strict();
-}
-const AsrPartialEventSchema = asrTranscriptEvent('asr.utterance.partial');
-const AsrFinalEventSchema = asrTranscriptEvent('asr.utterance.final');
+const AsrTranscriptEventFields = {
+  ...EventEnvelopeFields,
+  inputRoute: InputRouteSchema,
+  taskId: IdentifierSchema,
+  taskRotationGeneration: GenerationSchema,
+  utteranceId: IdentifierSchema,
+  revision: PositiveRevisionSchema,
+  text: NonBlankTextSchema,
+};
+const AsrPartialEventSchema = z
+  .object({
+    ...AsrTranscriptEventFields,
+    type: z.literal('asr.utterance.partial'),
+  })
+  .strict();
+const AsrFinalEventSchema = z
+  .object({
+    ...AsrTranscriptEventFields,
+    type: z.literal('asr.utterance.final'),
+    startMs: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+    endMs: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  })
+  .strict()
+  .superRefine((event, context) => {
+    if (event.endMs < event.startMs) {
+      context.addIssue({
+        code: 'custom',
+        path: ['endMs'],
+        message: 'endMs must not precede startMs',
+      });
+    }
+  });
 const AsrSegmentEndedEventSchema = z
   .object({
     ...EventEnvelopeFields,

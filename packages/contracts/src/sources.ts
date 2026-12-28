@@ -80,7 +80,7 @@ const DerivedLocatorSchema = z
 const MeetingAttributionSchema = z
   .object({
     kind: z.literal('meetingParticipant'),
-    participantId: IdentifierSchema.nullable(),
+    participantId: z.null(),
   })
   .strict();
 const UserAttributionSchema = z

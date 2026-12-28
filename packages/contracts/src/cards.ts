@@ -23,6 +23,35 @@ export type Continuation = z.infer<typeof ContinuationSchema>;
 export const CardStatusSchema = z.enum(['current', 'historical', 'expired']);
 export type CardStatus = z.infer<typeof CardStatusSchema>;
 
+export type CardTimeFields = {
+  status: CardStatus;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string | null;
+};
+
+export function validateCardTimes(card: CardTimeFields, context: z.RefinementCtx): void {
+  const createdAt = Date.parse(card.createdAt);
+  const updatedAt = Date.parse(card.updatedAt);
+  if (updatedAt < createdAt) {
+    context.addIssue({
+      code: 'custom',
+      path: ['updatedAt'],
+      message: 'updatedAt must not precede createdAt',
+    });
+  }
+  if (card.status === 'current' && card.expiresAt !== null) {
+    const expiresAt = Date.parse(card.expiresAt);
+    if (expiresAt < createdAt || expiresAt < updatedAt) {
+      context.addIssue({
+        code: 'custom',
+        path: ['expiresAt'],
+        message: 'A current card cannot expire before it was created or last updated',
+      });
+    }
+  }
+}
+
 /** One card is one focus; the strict shape rejects parallel candidates. */
 export const ResponseCardSchema = z
   .object({
@@ -43,25 +72,7 @@ export const ResponseCardSchema = z
   })
   .strict()
   .superRefine((card, context) => {
-    const createdAt = Date.parse(card.createdAt);
-    const updatedAt = Date.parse(card.updatedAt);
-    if (updatedAt < createdAt) {
-      context.addIssue({
-        code: 'custom',
-        path: ['updatedAt'],
-        message: 'updatedAt must not precede createdAt',
-      });
-    }
-    if (card.status === 'current' && card.expiresAt !== null) {
-      const expiresAt = Date.parse(card.expiresAt);
-      if (expiresAt < createdAt || expiresAt < updatedAt) {
-        context.addIssue({
-          code: 'custom',
-          path: ['expiresAt'],
-          message: 'A current card cannot expire before it was created or last updated',
-        });
-      }
-    }
+    validateCardTimes(card, context);
 
     const sourcesById = new Map<string, Source>();
     card.sources.forEach((source, index) => {

@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { CardStatusSchema, ResponseCardSchema, type ResponseCard } from './cards.js';
+import {
+  CardStatusSchema,
+  ResponseCardSchema,
+  validateCardTimes,
+  type ResponseCard,
+} from './cards.js';
 import { SourceKindSchema } from './sources.js';
 import {
   AsrStatusSchema,
@@ -81,6 +86,7 @@ export const RendererCardSchema = z
   })
   .strict()
   .superRefine((card, context) => {
+    validateCardTimes(card, context);
     const sourceIds = new Set<string>();
     card.sources.forEach((source, index) => {
       if (sourceIds.has(source.sourceId)) {
@@ -216,18 +222,51 @@ export function toRendererError(value: LocalError): RendererError {
   return RendererErrorSchema.parse({ code, recoveryAction, occurredAt: error.occurredAt });
 }
 
-export const RendererViewSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('noCard') }).strict(),
-  z.object({ kind: z.literal('response'), card: RendererCardSchema }).strict(),
-  z.object({ kind: z.literal('continuation'), card: RendererCardSchema }).strict(),
-  z
-    .object({
-      kind: z.literal('error'),
-      error: RendererErrorSchema,
-      lastCard: RendererCardSchema.nullable(),
-    })
-    .strict(),
-]);
+export const RendererViewSchema = z
+  .discriminatedUnion('kind', [
+    z.object({ kind: z.literal('noCard') }).strict(),
+    z.object({ kind: z.literal('response'), card: RendererCardSchema }).strict(),
+    z.object({ kind: z.literal('continuation'), card: RendererCardSchema }).strict(),
+    z
+      .object({
+        kind: z.literal('error'),
+        error: RendererErrorSchema,
+        lastCard: RendererCardSchema.nullable(),
+      })
+      .strict(),
+  ])
+  .superRefine((view, context) => {
+    if (view.kind === 'response' || view.kind === 'continuation') {
+      if (view.card.status !== 'current') {
+        context.addIssue({
+          code: 'custom',
+          path: ['card', 'status'],
+          message: 'Displayed card must be current',
+        });
+      }
+      if (view.kind === 'response' && view.card.continuations.length > 0) {
+        context.addIssue({
+          code: 'custom',
+          path: ['card', 'continuations'],
+          message: 'A card with a continuation must use the continuation view',
+        });
+      }
+      if (view.kind === 'continuation' && view.card.continuations.length === 0) {
+        context.addIssue({
+          code: 'custom',
+          path: ['card', 'continuations'],
+          message: 'The continuation view needs at least one same-card continuation',
+        });
+      }
+    }
+    if (view.kind === 'error' && view.lastCard !== null && view.lastCard.status !== 'current') {
+      context.addIssue({
+        code: 'custom',
+        path: ['lastCard', 'status'],
+        message: 'An error may retain only the last current card',
+      });
+    }
+  });
 export type RendererView = z.infer<typeof RendererViewSchema>;
 
 /** Explicit UI states prevent empty-card or missing-error inference. */
@@ -259,35 +298,32 @@ export const RendererStateSchema = z
     let currentCard: RendererCard | null = null;
     if (state.view.kind === 'response' || state.view.kind === 'continuation') {
       currentCard = state.view.card;
-      if (currentCard.status !== 'current') {
-        context.addIssue({
-          code: 'custom',
-          path: ['view', 'card', 'status'],
-          message: 'Displayed card must be current',
-        });
-      }
-      if (state.view.kind === 'response' && currentCard.continuations.length > 0) {
-        context.addIssue({
-          code: 'custom',
-          path: ['view', 'card', 'continuations'],
-          message: 'A card with a continuation must use the continuation view',
-        });
-      }
-      if (state.view.kind === 'continuation' && currentCard.continuations.length === 0) {
-        context.addIssue({
-          code: 'custom',
-          path: ['view', 'card', 'continuations'],
-          message: 'The continuation view needs at least one same-card continuation',
-        });
-      }
     }
     if (state.view.kind === 'error') {
       currentCard = state.view.lastCard;
-      if (currentCard !== null && currentCard.status !== 'current') {
+      if (state.view.error.code === 'sessionPaused' && state.status !== 'paused') {
         context.addIssue({
           code: 'custom',
-          path: ['view', 'lastCard', 'status'],
-          message: 'An error may retain only the last current card',
+          path: ['status'],
+          message: 'A sessionPaused error requires paused session status',
+        });
+      }
+      if (state.view.error.code === 'sessionEnded' && state.status !== 'ended') {
+        context.addIssue({
+          code: 'custom',
+          path: ['status'],
+          message: 'A sessionEnded error requires ended session status',
+        });
+      }
+      if (
+        state.status === 'ended' &&
+        state.view.error.recoveryAction !== 'close' &&
+        state.view.error.recoveryAction !== 'none'
+      ) {
+        context.addIssue({
+          code: 'custom',
+          path: ['view', 'error', 'recoveryAction'],
+          message: 'An ended session cannot offer a recovery or retry action',
         });
       }
     }
