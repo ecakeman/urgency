@@ -1,0 +1,92 @@
+{
+  "recordedOn": "2026-12-29",
+  "protocol": "A7-two-local-pipes-plus-independent-process-probe-v1",
+  "environment": {
+    "windowsCaption": "Microsoft Windows 11 Home China",
+    "windowsRelease": "25H2",
+    "windowsBuild": 26200,
+    "windowsBuildRevision": 9974,
+    "powershellVersion": "5.1.26100.9818",
+    "measurementProcessBits": 64,
+    "clrVersion": "4.0.30319.42000",
+    "dotNetFrameworkRelease": 533509,
+    "processorModel": "AMD Ryzen 7 6800H with Radeon Graphics",
+    "physicalCpuPackages": 1,
+    "physicalCores": 8,
+    "logicalProcessors": 16,
+    "physicalMemoryBytes": 14702026752,
+    "soundDeviceCount": 5,
+    "audioEndpointCount": 5
+  },
+  "method": {
+    "rounds": 3,
+    "warmupSecondsEachRound": 5,
+    "measureSecondsEachRound": 30,
+    "pipeRateHzPerRoute": 10,
+    "syntheticBytesPerPipeFrame": 3200,
+    "pipeFramesPerRoutePerRound": 300,
+    "responseProbeRateHz": 20,
+    "responseProbeSamplesPerRound": 600,
+    "privateBytesSamplePeriodSeconds": 1,
+    "pipeDirection": "collector-server-write-to-receiver-client-read",
+    "identityFieldsReported": false
+  },
+  "rounds": [
+    {
+      "MicSamples": 300,
+      "SystemSamples": 300,
+      "ProbeSamples": 600,
+      "MemorySamples": 31,
+      "WallMs": 30003.648,
+      "CpuMs": 703.125,
+      "CpuHostPercent": 0.1465,
+      "PrivateBytesBefore": 74190848,
+      "PrivateBytesAfter": 73875456,
+      "PrivateBytesSampledPeak": 75165696,
+      "PrivateBytesDelta": -315392,
+      "MicP95Ms": 0.176,
+      "SystemP95Ms": 0.175,
+      "ProbeP95Ms": 0.1206
+    },
+    {
+      "MicSamples": 300,
+      "SystemSamples": 300,
+      "ProbeSamples": 600,
+      "MemorySamples": 31,
+      "WallMs": 30001.87,
+      "CpuMs": 718.75,
+      "CpuHostPercent": 0.1497,
+      "PrivateBytesBefore": 74047488,
+      "PrivateBytesAfter": 73781248,
+      "PrivateBytesSampledPeak": 74076160,
+      "PrivateBytesDelta": -266240,
+      "MicP95Ms": 0.2061,
+      "SystemP95Ms": 0.2818,
+      "ProbeP95Ms": 0.1963
+    },
+    {
+      "MicSamples": 300,
+      "SystemSamples": 300,
+      "ProbeSamples": 600,
+      "MemorySamples": 31,
+      "WallMs": 29998.827,
+      "CpuMs": 578.125,
+      "CpuHostPercent": 0.1204,
+      "PrivateBytesBefore": 73945088,
+      "PrivateBytesAfter": 73781248,
+      "PrivateBytesSampledPeak": 73977856,
+      "PrivateBytesDelta": -163840,
+      "MicP95Ms": 0.1749,
+      "SystemP95Ms": 0.2018,
+      "ProbeP95Ms": 0.1898
+    }
+  ],
+  "regressionLimits": {
+    "CpuMs": 1437.5,
+    "PrivateBytesSampledPeak": 93957120,
+    "PrivateBytesDelta": 1949696,
+    "MicP95Ms": 0.4122,
+    "SystemP95Ms": 0.5636,
+    "ProbeP95Ms": 0.3926
+  }
+}
