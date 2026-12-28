@@ -84,7 +84,7 @@
   "regressionLimits": {
     "CpuMs": 1437.5,
     "PrivateBytesSampledPeak": 93957120,
-    "PrivateBytesDelta": 1949696,
+    "PrivateBytesPeakDelta": 1949696,
     "MicP95Ms": 0.4122,
     "SystemP95Ms": 0.5636,
     "ProbeP95Ms": 0.3926
