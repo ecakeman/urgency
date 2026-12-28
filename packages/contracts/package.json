@@ -18,6 +18,9 @@
   "scripts": {
     "build": "tsc --project tsconfig.json",
     "typecheck": "tsc --project tsconfig.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run --root ../.. packages/contracts"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
   }
 }
