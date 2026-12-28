@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { createManagementStub, type ManagementStub } from '../src/index.js';
+import { createManagementStub, type ManagementStub, type Service } from '../src/index.js';
+import { createDefaultSeed } from '../src/state.js';
 
 const now = new Date('2026-01-31T12:00:00.000Z');
 const createdAt = '2026-01-31T12:00:01.000Z';
@@ -19,7 +20,10 @@ function openStub(
   return stub;
 }
 
-function leaseRequest(leaseRequestId: string, service: 'model' | 'asr31' | 'asr30' = 'model') {
+function leaseRequest(
+  leaseRequestId: string,
+  service: 'model' | 'asr31' | 'asr30' | 'vision' = 'model',
+) {
   return {
     leaseRequestId,
     sessionId: 'synthetic-session-1',
@@ -31,7 +35,7 @@ function leaseRequest(leaseRequestId: string, service: 'model' | 'asr31' | 'asr3
 async function createLease(
   stub: ManagementStub,
   leaseRequestId: string,
-  service: 'model' | 'asr31' | 'asr30' = 'model',
+  service: 'model' | 'asr31' | 'asr30' | 'vision' = 'model',
 ) {
   const response = await stub.app.inject({
     method: 'POST',
@@ -53,15 +57,24 @@ function usageEvent(
   operationId: string,
   leaseId: string,
   usage: Record<string, unknown>,
-  service: 'model' | 'asr31' | 'asr30' = 'model',
+  service: Service | null = 'model',
   timestamp = createdAt,
 ) {
-  return { operationId, leaseId, service, createdAt: timestamp, usage };
+  return {
+    operationId,
+    leaseId,
+    ...(service === null ? {} : { service }),
+    createdAt: timestamp,
+    usage,
+  };
 }
 
 describe('management stub', () => {
   it('exposes only public catalog and me fields with independent 30-day seed batches', async () => {
-    const stub = openStub();
+    const seed = createDefaultSeed(now);
+    (seed.products[0] as unknown as Record<string, unknown>).internalTestPrice = 999999;
+    (seed.orders[0] as unknown as Record<string, unknown>).internalTestRisk = 'hidden';
+    const stub = openStub({ seed });
     const catalog = await stub.app.inject({ method: 'GET', url: '/v1/catalog' });
     const me = await stub.app.inject({ method: 'GET', url: '/v1/me' });
 
@@ -73,7 +86,9 @@ describe('management stub', () => {
     expect(catalogBody.products.every((product) => product.validDays === 30)).toBe(true);
     expect(JSON.stringify(catalogBody)).not.toContain('tokenInputCreditsPerToken');
     expect(JSON.stringify(catalogBody)).not.toContain('audioCreditsPerSecond');
+    expect(JSON.stringify(catalogBody)).not.toContain('internalTestPrice');
     expect(JSON.stringify(meBody)).not.toContain('rateSnapshot');
+    expect(JSON.stringify(meBody)).not.toContain('internalTestRisk');
     expect(meBody.batches).toHaveLength(2);
     expect(new Set(meBody.batches.map((batch) => batch.batchId)).size).toBe(2);
     for (const batch of meBody.batches) {
@@ -200,6 +215,106 @@ describe('management stub', () => {
     expect(secondUsage.json().debitedCredits).toBe(10);
   });
 
+  it('derives an omitted usage service from the lease and accepts the explicit same-service retry', async () => {
+    const stub = openStub();
+    const lease = await createLease(stub, 'asr31-restart-lease', 'asr31');
+    const outboxPayload = usageEvent(
+      'asr31-restart-operation',
+      lease.leaseId,
+      { inputTokens: 4, outputTokens: 1 },
+      null,
+    );
+    const first = await stub.app.inject({
+      method: 'POST',
+      url: '/v1/usage-events',
+      payload: outboxPayload,
+    });
+    const retry = await stub.app.inject({
+      method: 'POST',
+      url: '/v1/usage-events',
+      payload: { ...outboxPayload, service: 'asr31' },
+    });
+    expect(first.statusCode).toBe(200);
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json()).toEqual(first.json());
+    expect(first.json().debitedCredits).toBe(5);
+  });
+
+  it('keeps provider and usage idempotency single-shot under concurrent duplicate requests', async () => {
+    let providerCalls = 0;
+    const stub = openStub({
+      issueProviderLease: async (request) => {
+        providerCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        return {
+          kind: 'success',
+          expiresAt: new Date(now.getTime() + 60_000).toISOString(),
+          serviceRoute: `stub://${request.service}`,
+        };
+      },
+    });
+    const request = leaseRequest('concurrent-lease');
+    const [firstLeaseResponse, secondLeaseResponse] = await Promise.all([
+      stub.app.inject({ method: 'POST', url: '/v1/provider-leases', payload: request }),
+      stub.app.inject({ method: 'POST', url: '/v1/provider-leases', payload: request }),
+    ]);
+    expect(providerCalls).toBe(1);
+    expect(firstLeaseResponse.statusCode).toBe(200);
+    expect(secondLeaseResponse.statusCode).toBe(200);
+    expect(secondLeaseResponse.json()).toEqual(firstLeaseResponse.json());
+
+    const lease = firstLeaseResponse.json() as { leaseId: string };
+    const payload = usageEvent('concurrent-operation', lease.leaseId, { inputTokens: 2 });
+    const [firstUsageResponse, secondUsageResponse] = await Promise.all([
+      stub.app.inject({ method: 'POST', url: '/v1/usage-events', payload }),
+      stub.app.inject({ method: 'POST', url: '/v1/usage-events', payload }),
+    ]);
+    expect(firstUsageResponse.statusCode).toBe(200);
+    expect(secondUsageResponse.statusCode).toBe(200);
+    expect(secondUsageResponse.json()).toEqual(firstUsageResponse.json());
+    expect(firstUsageResponse.json().balanceAfter).toBe(23);
+  });
+
+  it('uses vision as an independent token lease and rejects media or meeting正文 payloads', async () => {
+    const stub = openStub();
+    const modelLease = await createLease(stub, 'model-independent-lease', 'model');
+    const visionLease = await createLease(stub, 'vision-independent-lease', 'vision');
+    expect(visionLease.leaseId).not.toBe(modelLease.leaseId);
+    expect(visionLease.service).toBe('vision');
+
+    const visionUsage = await stub.app.inject({
+      method: 'POST',
+      url: '/v1/usage-events',
+      payload: usageEvent(
+        'vision-operation',
+        visionLease.leaseId,
+        { inputTokens: 6, outputTokens: 2 },
+        'vision',
+      ),
+    });
+    expect(visionUsage.statusCode).toBe(200);
+    expect(visionUsage.json().debitedCredits).toBe(8);
+
+    const mediaRequest = await stub.app.inject({
+      method: 'POST',
+      url: '/v1/provider-leases',
+      payload: { ...leaseRequest('vision-media-request', 'vision'), image: 'base64-media' },
+    });
+    expect(mediaRequest.statusCode).toBe(400);
+    expect(JSON.stringify(mediaRequest.json())).not.toContain('base64-media');
+
+    const bodyRequest = await stub.app.inject({
+      method: 'POST',
+      url: '/v1/usage-events',
+      payload: {
+        ...usageEvent('vision-body-operation', visionLease.leaseId, { inputTokens: 1 }, 'vision'),
+        text: 'meeting正文',
+      },
+    });
+    expect(bodyRequest.statusCode).toBe(400);
+    expect(JSON.stringify(bodyRequest.json())).not.toContain('meeting正文');
+  });
+
   it('debits the earliest-expiring batch first and allows a negative balance', async () => {
     const stub = openStub();
     const lease = await createLease(stub, 'debit-lease');
@@ -215,6 +330,37 @@ describe('management stub', () => {
     const me = await stub.app.inject({ method: 'GET', url: '/v1/me' });
     const body = me.json() as { batches: Array<Record<string, unknown>> };
     expect(body.batches.map((batch) => batch.remainingCredits)).toEqual([0, 0]);
+  });
+
+  it('debits the earliest batch first, then admits a lease after that batch expires', async () => {
+    let currentTime = new Date(now);
+    const stub = createManagementStub({ now: () => new Date(currentTime) });
+    openStubs.push(stub);
+    const lease = await createLease(stub, 'early-expiry-lease');
+    const firstDebit = await stub.app.inject({
+      method: 'POST',
+      url: '/v1/usage-events',
+      payload: usageEvent('early-expiry-operation', lease.leaseId, { inputTokens: 3 }),
+    });
+    expect(firstDebit.statusCode).toBe(200);
+    const afterFirstDebit = (await stub.app.inject({ method: 'GET', url: '/v1/me' })).json() as {
+      batches: Array<Record<string, unknown>>;
+    };
+    expect(afterFirstDebit.batches.map((batch) => batch.remainingCredits)).toEqual([2, 20]);
+
+    currentTime = new Date(now.getTime() + 21 * 24 * 60 * 60 * 1_000);
+    const afterExpiry = (await stub.app.inject({ method: 'GET', url: '/v1/me' })).json() as {
+      balance: number;
+      batches: Array<Record<string, unknown>>;
+    };
+    expect(afterExpiry.balance).toBe(20);
+    expect(afterExpiry.batches.map((batch) => batch.status)).toEqual(['expired', 'active']);
+    const postExpiryLease = await stub.app.inject({
+      method: 'POST',
+      url: '/v1/provider-leases',
+      payload: leaseRequest('post-expiry-lease'),
+    });
+    expect(postExpiryLease.statusCode).toBe(200);
   });
 
   it('returns the original accounting result for same-content retries and conflicts on different content', async () => {

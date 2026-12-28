@@ -7,7 +7,7 @@ const IdentifierSchema = z
   .regex(/^[A-Za-z0-9_-]+$/);
 const TokenCountSchema = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 
-export const ServiceSchema = z.enum(['model', 'asr31', 'asr30']);
+export const ServiceSchema = z.enum(['model', 'asr31', 'asr30', 'vision']);
 export const UsageMetricsSchema = z
   .object({
     inputTokens: TokenCountSchema.optional(),
@@ -41,7 +41,7 @@ export const UsageEventSchema = z
   .object({
     operationId: IdentifierSchema,
     leaseId: IdentifierSchema,
-    service: ServiceSchema,
+    service: ServiceSchema.optional(),
     createdAt: z.string().datetime({ offset: true }),
     usage: UsageMetricsSchema,
   })

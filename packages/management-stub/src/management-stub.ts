@@ -47,6 +47,7 @@ type LeaseRequestRecord = {
 
 type UsageRecord = {
   fingerprint: string;
+  service: Service;
   result: StoredAccountingResult;
 };
 
@@ -94,7 +95,16 @@ function makePublicCatalog(state: ManagementSeed) {
   return {
     catalogVersion: state.catalogVersion,
     effectiveAt: state.catalogEffectiveAt,
-    products: state.products.map((product) => ({ ...product })),
+    products: state.products.map((product) => ({
+      productConfigId: product.productConfigId,
+      displayName: product.displayName,
+      priceMinor: product.priceMinor,
+      currency: product.currency,
+      grantedCredits: product.grantedCredits,
+      upgradeMultiplier: product.upgradeMultiplier,
+      validDays: product.validDays,
+      saleStatus: product.saleStatus,
+    })),
   };
 }
 
@@ -125,7 +135,14 @@ function makePublicMe(state: ManagementSeed, now: Date, creditDebt: number) {
         status: expired ? 'expired' : remainingCredits === 0 ? 'depleted' : 'active',
       };
     }),
-    orders: state.orders.map((order) => ({ ...order })),
+    orders: state.orders.map((order) => ({
+      orderId: order.orderId,
+      productConfigId: order.productConfigId,
+      displayName: order.displayName,
+      status: order.status,
+      createdAt: order.createdAt,
+      settledAt: order.settledAt,
+    })),
   };
 }
 
@@ -274,13 +291,14 @@ export function createManagementStub(options: CreateManagementStubOptions = {}):
     const parsed = UsageEventSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send(errorBody('USAGE_INVALID'));
     const usageEvent = parsed.data;
-    const fingerprint = stableStringify({
-      leaseId: usageEvent.leaseId,
-      service: usageEvent.service,
-      usage: usageEvent.usage,
-    });
     const previous = usageEvents.get(usageEvent.operationId);
     if (previous !== undefined) {
+      const effectiveService = usageEvent.service ?? previous.service;
+      const fingerprint = stableStringify({
+        leaseId: usageEvent.leaseId,
+        service: effectiveService,
+        usage: usageEvent.usage,
+      });
       if (previous.fingerprint !== fingerprint) {
         return reply.code(409).send(errorBody('IDEMPOTENCY_CONFLICT'));
       }
@@ -289,12 +307,17 @@ export function createManagementStub(options: CreateManagementStubOptions = {}):
 
     const lease = leases.get(usageEvent.leaseId);
     if (lease === undefined) return reply.code(404).send(errorBody('LEASE_NOT_FOUND'));
-    if (
-      lease.service !== usageEvent.service ||
-      !isFinalUsageCompatible(lease.service, usageEvent.usage)
-    ) {
+    if (usageEvent.service !== undefined && lease.service !== usageEvent.service) {
       return reply.code(422).send(errorBody('USAGE_INVALID'));
     }
+    if (!isFinalUsageCompatible(lease.service, usageEvent.usage)) {
+      return reply.code(422).send(errorBody('USAGE_INVALID'));
+    }
+    const fingerprint = stableStringify({
+      leaseId: usageEvent.leaseId,
+      service: lease.service,
+      usage: usageEvent.usage,
+    });
     const rateSnapshot = rateSnapshots.get(lease.rateSnapshotId);
     if (rateSnapshot === undefined) return reply.code(503).send(errorBody('CONFIG_UNAVAILABLE'));
     const debitedCredits = calculateDebit(usageEvent.usage, lease.service, rateSnapshot);
@@ -311,6 +334,7 @@ export function createManagementStub(options: CreateManagementStubOptions = {}):
     };
     usageEvents.set(usageEvent.operationId, {
       fingerprint,
+      service: lease.service,
       result,
     });
     return reply.code(200).send(result);
