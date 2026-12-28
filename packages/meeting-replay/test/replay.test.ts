@@ -1,0 +1,514 @@
+import { describe, expect, it } from 'vitest';
+import {
+  CONTRACT_FORMAT_VERSION,
+  RendererStateSchema,
+  type LocalEvent,
+  type ModelRequest,
+  type ResponseCard,
+} from '@urgency/contracts';
+import {
+  createReplayProcessor,
+  type ReplayDecisionContext,
+  type ReplayOpportunity,
+} from '@urgency/meeting-replay';
+import {
+  microphoneFinal,
+  microphoneDisconnected,
+  microphonePartial,
+  microphoneSegmentEnded,
+  microphoneSpeechStarted,
+  sessionEnded,
+  sessionPaused,
+  sessionStarted,
+  sourceForFinal,
+  sourceIdForFinal,
+  systemAudioFinal,
+} from './fixtures.js';
+
+const completedAt = '2026-01-05T09:00:10.000Z';
+
+function currentCard(projection: NonNullable<ReturnType<typeof RendererStateSchema.parse>>) {
+  if (projection.view.kind === 'response' || projection.view.kind === 'continuation') {
+    return projection.view.card;
+  }
+  if (projection.view.kind === 'error') return projection.view.lastCard;
+  return null;
+}
+
+function cardFor(
+  request: ModelRequest,
+  finalEvent: Extract<LocalEvent, { type: 'asr.utterance.final' }>,
+): ResponseCard {
+  return {
+    formatVersion: CONTRACT_FORMAT_VERSION,
+    sessionId: request.sessionId,
+    sessionGeneration: request.sessionGeneration,
+    cardId: request.cardId,
+    focusGeneration: request.focusGeneration,
+    status: 'current',
+    focus: 'Confirm the integration test window before setting the release date.',
+    naturalSupplement: 'The source says the date depends on integration testing.',
+    speakableExpression: 'Can we confirm the integration test window before setting the date?',
+    sources: [sourceForFinal(finalEvent)],
+    continuations: [],
+    createdAt: request.createdAt,
+    updatedAt: request.createdAt,
+    expiresAt: null,
+  };
+}
+
+function resultEvent(
+  request: ModelRequest,
+  outcome: Record<string, unknown>,
+  eventId = `result-${request.requestId}`,
+): LocalEvent {
+  return {
+    formatVersion: CONTRACT_FORMAT_VERSION,
+    sessionId: request.sessionId,
+    sessionGeneration: request.sessionGeneration,
+    eventId,
+    occurredAt: completedAt,
+    type: 'generation.result',
+    result: {
+      formatVersion: CONTRACT_FORMAT_VERSION,
+      request,
+      outcome,
+      completedAt,
+    },
+  } as LocalEvent;
+}
+
+function requestForContext(context: ReplayDecisionContext, serial: number): ModelRequest {
+  const finalEvent = context.finals.at(-1);
+  if (finalEvent === undefined) throw new Error('Decision fixture needs a stable final');
+  const current = currentCard(context.projection);
+  const requestKind = context.trigger === 'meeting-final' ? 'newFocus' : 'continuation';
+  const focusGeneration =
+    requestKind === 'newFocus' ? (current?.focusGeneration ?? 0) + 1 : current?.focusGeneration;
+  const cardId = requestKind === 'newFocus' ? `synthetic-card-${focusGeneration}` : current?.cardId;
+  if (focusGeneration === undefined || cardId === undefined) {
+    throw new Error('Continuation fixture needs a current card');
+  }
+  return {
+    formatVersion: CONTRACT_FORMAT_VERSION,
+    sessionId: finalEvent.sessionId,
+    sessionGeneration: finalEvent.sessionGeneration,
+    cardId,
+    focusGeneration,
+    requestId: `synthetic-request-${serial}`,
+    requestKind,
+    sourceIds: context.sources.map((source) => source.sourceId),
+    createdAt: finalEvent.occurredAt,
+  };
+}
+
+function makeProcessor(
+  choose: (context: ReplayDecisionContext, serial: number) => ReplayOpportunity = () => ({
+    kind: 'none',
+  }),
+) {
+  const contexts: ReplayDecisionContext[] = [];
+  let serial = 0;
+  const processor = createReplayProcessor({
+    bindFinalSource: sourceForFinal,
+    decideOpportunity: (context) => {
+      contexts.push(context);
+      serial += 1;
+      return choose(context, serial);
+    },
+  });
+  const apply = (input: unknown) => {
+    const step = processor.apply(input);
+    if (step.projection !== null) {
+      expect(RendererStateSchema.safeParse(step.projection).success).toBe(true);
+    }
+    return step;
+  };
+  return { processor, contexts, apply };
+}
+
+function requestOpportunity(context: ReplayDecisionContext, serial: number): ReplayOpportunity {
+  return {
+    kind: 'request',
+    request: requestForContext(context, serial),
+    requestEventId: `synthetic-request-event-${serial}`,
+  };
+}
+
+function publishInitialCard() {
+  const harness = makeProcessor((context, serial) =>
+    context.trigger === 'meeting-final' ? requestOpportunity(context, serial) : { kind: 'none' },
+  );
+  harness.apply(sessionStarted());
+  const finalEvent = systemAudioFinal();
+  const requested = harness.apply(finalEvent);
+  if (requested.request === undefined) throw new Error('Meeting final did not register a request');
+  const published = harness.apply(
+    resultEvent(requested.request, {
+      kind: 'newFocus',
+      card: cardFor(requested.request, finalEvent),
+    }),
+  );
+  return { ...harness, finalEvent, request: requested.request, published };
+}
+
+describe('meeting replay processor', () => {
+  it('drives a healthy meeting final through an internal request and later result', () => {
+    const harness = makeProcessor(requestOpportunity);
+    const started = harness.apply(sessionStarted());
+    expect(started.projection?.view).toEqual({ kind: 'noCard' });
+
+    const finalEvent = systemAudioFinal();
+    const step = harness.apply(finalEvent);
+    expect(harness.contexts).toHaveLength(1);
+    expect(harness.contexts[0]?.trigger).toBe('meeting-final');
+    expect(step.request?.requestKind).toBe('newFocus');
+    expect(step.projection?.view).toEqual({ kind: 'noCard' });
+
+    const finalTrace = step.trace.find((entry) => entry.eventId === finalEvent.eventId);
+    const requestTrace = step.trace.find((entry) => entry.eventType === 'generation.requested');
+    expect(finalTrace).toBeDefined();
+    expect(requestTrace).toBeDefined();
+    expect(finalTrace!.sequence).toBeLessThan(requestTrace!.sequence);
+    expect(JSON.stringify(step.trace)).not.toContain(finalEvent.text);
+
+    const published = harness.apply(
+      resultEvent(step.request!, { kind: 'newFocus', card: cardFor(step.request!, finalEvent) }),
+    );
+    expect(published.cardChange).toEqual({
+      kind: 'published',
+      cardId: step.request!.cardId,
+      focusGeneration: step.request!.focusGeneration,
+    });
+    expect(published.projection?.view.kind).toBe('response');
+    expect(currentCard(published.projection!)?.cardId).toBe(step.request!.cardId);
+  });
+
+  it('treats same-event replay as idempotent and rejects a rewritten transcript under that ID', () => {
+    const harness = makeProcessor(requestOpportunity);
+    harness.apply(sessionStarted());
+    const original = systemAudioFinal();
+    const first = harness.apply(original);
+    expect(first.request).toBeDefined();
+    expect(first.projection?.view).toEqual({ kind: 'noCard' });
+    const repeated = harness.apply(original);
+    expect(repeated.status).toBe('ignored');
+    expect(repeated.trace[0]?.status).toBe('ignored');
+
+    const rewrittenText = 'An altered transcript must not be published.';
+    const rewritten = harness.apply(systemAudioFinal({ text: rewrittenText }));
+    expect(rewritten.status).toBe('rejected');
+    expect(rewritten.trace[0]?.status).toBe('rejected');
+    expect(rewritten.request).toBeUndefined();
+    expect(harness.contexts).toHaveLength(1);
+    expect(JSON.stringify(rewritten.trace)).not.toContain(original.text);
+    expect(JSON.stringify(rewritten.trace)).not.toContain(rewrittenText);
+    expect(first.projection?.view.kind).toBe('noCard');
+
+    const rewrittenSourceEvent = systemAudioFinal({ text: rewrittenText });
+    const attemptedPublish = harness.apply(
+      resultEvent(
+        first.request!,
+        { kind: 'newFocus', card: cardFor(first.request!, rewrittenSourceEvent) },
+        'rewritten-source-result',
+      ),
+    );
+    expect(attemptedPublish.cardChange.kind).not.toBe('published');
+    expect(currentCard(attemptedPublish.projection!)).toBeNull();
+    expect(JSON.stringify(attemptedPublish.trace)).not.toContain(original.text);
+    expect(JSON.stringify(attemptedPublish.trace)).not.toContain(rewrittenText);
+  });
+
+  it('keeps the current card frozen across partial revisions and evaluates only after final plus boundary', () => {
+    const harness = makeProcessor((context, serial) =>
+      context.trigger === 'meeting-final' ? requestOpportunity(context, serial) : { kind: 'none' },
+    );
+    harness.apply(sessionStarted());
+    const meetingFinal = systemAudioFinal();
+    const initialRequest = harness.apply(meetingFinal).request!;
+    harness.apply(
+      resultEvent(initialRequest, {
+        kind: 'newFocus',
+        card: cardFor(initialRequest, meetingFinal),
+      }),
+    );
+
+    const utteranceId = 'synthetic-revising-user-utterance';
+    const frozenCardId = initialRequest.cardId;
+    const started = harness.apply(
+      microphoneSpeechStarted({ eventId: 'revision-speech-started', utteranceId }),
+    );
+    expect(started.projection?.status).toBe('user-speaking');
+    expect(currentCard(started.projection!)?.cardId).toBe(frozenCardId);
+
+    const partialOne = harness.apply(
+      microphonePartial({ eventId: 'revision-partial-1', utteranceId, revision: 1 }),
+    );
+    const partialTwo = harness.apply(
+      microphonePartial({
+        eventId: 'revision-partial-2',
+        utteranceId,
+        revision: 2,
+        text: 'I can confirm the integration test window this afternoon',
+      }),
+    );
+    expect(partialOne.projection?.status).toBe('user-speaking');
+    expect(partialTwo.projection?.status).toBe('user-speaking');
+    expect(currentCard(partialOne.projection!)?.cardId).toBe(frozenCardId);
+    expect(currentCard(partialTwo.projection!)?.cardId).toBe(frozenCardId);
+    expect(
+      harness.contexts.filter((context) => context.trigger === 'user-turn-ended'),
+    ).toHaveLength(0);
+
+    const final = harness.apply(
+      microphoneFinal({ eventId: 'revision-final', utteranceId, revision: 3 }),
+    );
+    expect(final.projection?.status).toBe('user-speaking');
+    expect(currentCard(final.projection!)?.cardId).toBe(frozenCardId);
+    expect(
+      harness.contexts.filter((context) => context.trigger === 'user-turn-ended'),
+    ).toHaveLength(0);
+
+    const boundary = harness.apply(
+      microphoneSegmentEnded({ eventId: 'revision-boundary', utteranceId }),
+    );
+    expect(boundary.request).toBeUndefined();
+    expect(boundary.cardChange.kind).toBe('retained');
+    expect(currentCard(boundary.projection!)?.cardId).toBe(frozenCardId);
+    expect(
+      harness.contexts.filter((context) => context.trigger === 'user-turn-ended'),
+    ).toHaveLength(1);
+  });
+
+  it('does not let a new event ID for an earlier turn boundary finish a later turn', () => {
+    const harness = publishInitialCard();
+    const firstMicFinal = microphoneFinal({
+      eventId: 'first-mic-final',
+      utteranceId: 'utterance-previous-turn',
+    });
+    harness.apply(
+      microphoneSpeechStarted({
+        eventId: 'first-mic-start',
+        utteranceId: 'utterance-previous-turn',
+      }),
+    );
+    harness.apply(firstMicFinal);
+    const oldBoundary = microphoneSegmentEnded({
+      eventId: 'first-turn-boundary',
+      utteranceId: 'utterance-previous-turn',
+    });
+    harness.apply(oldBoundary);
+    expect(
+      harness.contexts.filter((context) => context.trigger === 'user-turn-ended'),
+    ).toHaveLength(1);
+
+    harness.apply(
+      microphoneSpeechStarted({
+        eventId: 'second-mic-start',
+        utteranceId: 'utterance-current-turn',
+      }),
+    );
+    harness.apply(
+      microphoneFinal({
+        eventId: 'second-mic-final',
+        utteranceId: 'utterance-current-turn',
+        text: 'The current turn has a final but no boundary yet.',
+      }),
+    );
+    const replayedBoundary = harness.apply({
+      ...oldBoundary,
+      eventId: 'old-boundary-with-new-event-id',
+    });
+    expect(replayedBoundary.status).toBe('ignored');
+    expect(replayedBoundary.trace[0]?.status).toBe('ignored');
+    expect(replayedBoundary.projection?.status).toBe('user-speaking');
+    expect(
+      harness.contexts.filter((context) => context.trigger === 'user-turn-ended'),
+    ).toHaveLength(1);
+  });
+
+  it('does not evaluate a disconnected microphone turn as finished', () => {
+    const harness = publishInitialCard();
+    harness.apply(microphoneSpeechStarted());
+    harness.apply(microphoneFinal());
+    harness.apply(microphoneDisconnected());
+    const boundary = harness.apply(microphoneSegmentEnded());
+    expect(boundary.status).toBe('ignored');
+    expect(boundary.trace[0]?.status).toBe('ignored');
+    expect(boundary.projection?.status).toBe('user-speaking');
+    expect(boundary.projection?.view.kind).toBe('error');
+    expect(currentCard(boundary.projection!)?.cardId).toBe(harness.request.cardId);
+    expect(
+      harness.contexts.filter((context) => context.trigger === 'user-turn-ended'),
+    ).toHaveLength(0);
+  });
+
+  it('appends a user-source continuation to the same card with only safe source references', () => {
+    const harness = makeProcessor(requestOpportunity);
+    harness.apply(sessionStarted());
+    const meetingFinal = systemAudioFinal();
+    const focusRequest = harness.apply(meetingFinal).request!;
+    harness.apply(
+      resultEvent(focusRequest, { kind: 'newFocus', card: cardFor(focusRequest, meetingFinal) }),
+    );
+
+    harness.apply(microphoneSpeechStarted());
+    const userFinal = microphoneFinal();
+    harness.apply(userFinal);
+    const turn = harness.apply(microphoneSegmentEnded());
+    const continuationRequest = turn.request!;
+    expect(continuationRequest.requestKind).toBe('continuation');
+    expect(continuationRequest.cardId).toBe(focusRequest.cardId);
+    expect(continuationRequest.focusGeneration).toBe(focusRequest.focusGeneration);
+    expect(continuationRequest.sourceIds).toContain(sourceIdForFinal(userFinal));
+
+    const continuation = {
+      continuationId: 'synthetic-continuation-1',
+      naturalSupplement: 'The test window remains to be confirmed.',
+      speakableExpression: 'Can we confirm the test window?',
+      sourceIds: continuationRequest.sourceIds,
+      createdAt: completedAt,
+    };
+    let result: ReturnType<typeof harness.apply> | undefined;
+    expect(() => {
+      result = harness.apply(
+        resultEvent(continuationRequest, { kind: 'continuation', continuation }),
+      );
+    }).not.toThrow();
+    expect(result?.cardChange).toEqual({
+      kind: 'continued',
+      cardId: focusRequest.cardId,
+      focusGeneration: focusRequest.focusGeneration,
+    });
+    expect(result?.projection?.view.kind).toBe('continuation');
+    if (result?.projection?.view.kind === 'continuation') {
+      const sourceIds = result.projection.view.card.sources.map((source) => source.sourceId);
+      expect(sourceIds).toContain(sourceIdForFinal(userFinal));
+      expect(JSON.stringify(result.projection.view.card.sources)).not.toContain(userFinal.text);
+      expect(result.projection.view.card.sources.every((source) => !('text' in source))).toBe(true);
+    }
+  });
+
+  it('does not publish success after the matching request has failed', () => {
+    const harness = makeProcessor(requestOpportunity);
+    harness.apply(sessionStarted());
+    const finalEvent = systemAudioFinal();
+    const request = harness.apply(finalEvent).request!;
+    const failed = harness.apply(
+      resultEvent(request, {
+        kind: 'failed',
+        error: {
+          formatVersion: CONTRACT_FORMAT_VERSION,
+          sessionId: request.sessionId,
+          sessionGeneration: request.sessionGeneration,
+          errorId: 'synthetic-failure',
+          code: 'provider_failure',
+          message: 'synthetic failure detail',
+          retryable: false,
+          occurredAt: completedAt,
+          requestId: request.requestId,
+        },
+      }),
+    );
+    expect(failed.projection?.view.kind).toBe('error');
+
+    const lateSuccess = harness.apply(
+      resultEvent(
+        request,
+        { kind: 'newFocus', card: cardFor(request, finalEvent) },
+        'late-success',
+      ),
+    );
+    expect(lateSuccess.status).toBe('ignored');
+    expect(lateSuccess.trace[0]?.status).toBe('ignored');
+    expect(lateSuccess.projection?.view.kind).toBe('error');
+    expect(currentCard(lateSuccess.projection!)).toBeNull();
+    expect(JSON.stringify(lateSuccess.trace)).not.toContain(finalEvent.text);
+  });
+
+  it.each([
+    ['paused', sessionPaused],
+    ['ended', sessionEnded],
+  ])(
+    'keeps the last valid card and ignores pending success after session is %s',
+    (_state, makeTerminalEvent) => {
+      const harness = publishInitialCard();
+      const retainedCardId = harness.request.cardId;
+      const nextFinal = systemAudioFinal({
+        eventId: 'next-topic-final-before-stop',
+        taskId: 'synthetic-system-task-after-rotation',
+        taskRotationGeneration: 3,
+        utteranceId: 'synthetic-next-topic-utterance',
+      });
+      const pendingRequest = harness.apply(nextFinal).request!;
+      expect(pendingRequest.cardId).not.toBe(retainedCardId);
+
+      const stopped = harness.apply(makeTerminalEvent());
+      expect(stopped.projection?.status).toBe(_state === 'ended' ? 'ended' : 'paused');
+      expect(stopped.projection?.view.kind).toBe('error');
+      expect(currentCard(stopped.projection!)?.cardId).toBe(retainedCardId);
+
+      const lateSuccess = harness.apply(
+        resultEvent(
+          pendingRequest,
+          {
+            kind: 'newFocus',
+            card: cardFor(pendingRequest, nextFinal),
+          },
+          `late-result-after-${_state}`,
+        ),
+      );
+      expect(lateSuccess.status).toBe('ignored');
+      expect(lateSuccess.trace[0]?.status).toBe('ignored');
+      expect(currentCard(lateSuccess.projection!)?.cardId).toBe(retainedCardId);
+    },
+  );
+
+  it('keeps session and focus generations stable when a rotated ASR task has no new opportunity', () => {
+    const harness = makeProcessor((context, serial) =>
+      context.trigger === 'meeting-final' && serial === 1
+        ? requestOpportunity(context, serial)
+        : { kind: 'none' },
+    );
+    harness.apply(sessionStarted());
+    const firstFinal = systemAudioFinal();
+    const initialRequest = harness.apply(firstFinal).request!;
+    harness.apply(
+      resultEvent(initialRequest, { kind: 'newFocus', card: cardFor(initialRequest, firstFinal) }),
+    );
+
+    const rotatedFinal = systemAudioFinal({
+      eventId: 'rotated-task-final',
+      taskId: 'synthetic-system-task-rotated',
+      taskRotationGeneration: 3,
+      utteranceId: 'synthetic-rotated-task-utterance',
+    });
+    const step = harness.apply(rotatedFinal);
+    expect(step.request).toBeUndefined();
+    expect(step.projection?.sessionId).toBe(initialRequest.sessionId);
+    expect(step.projection?.sessionGeneration).toBe(initialRequest.sessionGeneration);
+    expect(currentCard(step.projection!)?.cardId).toBe(initialRequest.cardId);
+    expect(currentCard(step.projection!)?.focusGeneration).toBe(initialRequest.focusGeneration);
+  });
+
+  it('scopes event identity to a session so the next session can reuse an old event ID', () => {
+    const harness = makeProcessor();
+    const firstStart = sessionStarted({
+      sessionId: 'old-session',
+      sessionGeneration: 1,
+      eventId: 'shared-event-id',
+    });
+    harness.apply(firstStart);
+    harness.apply(sessionEnded({ sessionId: 'old-session', sessionGeneration: 1 }));
+
+    const nextStart = sessionStarted({
+      sessionId: 'new-session',
+      sessionGeneration: 1,
+      eventId: 'shared-event-id',
+    });
+    const step = harness.apply(nextStart);
+    expect(step.status).toBe('applied');
+    expect(step.projection?.sessionId).toBe('new-session');
+    expect(step.projection?.view).toEqual({ kind: 'noCard' });
+  });
+});
