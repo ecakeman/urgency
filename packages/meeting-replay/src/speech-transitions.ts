@@ -249,6 +249,10 @@ export class SpeechTransitions {
       this.runtime.retiredUtterances.add(key);
       return { status: 'ignored', reason: 'noActiveSpeechTurn' };
     }
+    const latestUtterance = [...this.runtime.turn.startedUtterances].at(-1);
+    if (latestUtterance !== key) {
+      return { status: 'ignored', reason: 'supersededUtteranceBoundary' };
+    }
     if (!this.runtime.isCurrentRouteHealthy(this.runtime.state, 'microphone')) {
       this.runtime.retireRouteUtterances('microphone');
       this.runtime.retiredUtterances.add(key);
@@ -281,16 +285,12 @@ export class SpeechTransitions {
       };
     }
     const turn = this.runtime.turn;
-    const utteranceKeys = new Set([
-      ...turn.startedUtterances,
-      ...turn.finals.map(eventKey),
-      ...turn.segmentEndedUtterances,
-    ]);
+    const latestUtterance = [...turn.startedUtterances].at(-1);
     if (
-      [...utteranceKeys].some(
-        (key) =>
-          !turn.segmentEndedUtterances.has(key) ||
-          this.runtime.utterances.get(key)?.final === undefined,
+      latestUtterance === undefined ||
+      !turn.segmentEndedUtterances.has(latestUtterance) ||
+      [...turn.startedUtterances].some(
+        (key) => this.runtime.utterances.get(key)?.final === undefined,
       )
     ) {
       return { status: 'ignored', reason: 'incompleteSpeechTurn' };
