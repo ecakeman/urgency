@@ -18,6 +18,19 @@ export {
   type CaptureTransportErrorCode,
 } from './frame.js';
 export {
+  CAPTURE_CONTROL_FORMAT_VERSION,
+  MAX_CONTROL_LINE_CHARACTERS,
+  CaptureControlLineDecoder,
+  decodeCaptureControlLine,
+  encodeCaptureControlLine,
+  type CaptureControlBinding,
+  type CaptureControlCommand,
+  type CaptureControlCommandName,
+  type CaptureControlMessage,
+  type CaptureControlStatus,
+  type CaptureControlStatusName,
+} from './control.js';
+export {
   LocalCaptureReceiver,
   type CapturePipeStatus,
   type CaptureReceiveResult,

@@ -29,6 +29,8 @@ export interface CaptureFrame {
 
 export type CaptureTransportErrorCode =
   | 'invalid_frame'
+  | 'invalid_control'
+  | 'session_mismatch'
   | 'wrong_route'
   | 'stale_generation'
   | 'transport_overrun'

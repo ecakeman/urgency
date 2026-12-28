@@ -14,6 +14,7 @@ interface RouteState {
   readonly frames: CaptureFrame[];
   decoder: CaptureFrameStreamDecoder;
   status: CapturePipeStatus;
+  entryMode: 'stream' | 'record' | null;
 }
 
 export interface LocalCaptureReceiverOptions {
@@ -64,6 +65,13 @@ export class LocalCaptureReceiver {
     if (state.status === 'fault') {
       throw new CaptureTransportError('stopped', 'Capture pipe is faulted');
     }
+    if (chunk.byteLength > 0 && state.entryMode === 'record') {
+      this.failRoute(state);
+      throw new CaptureTransportError('invalid_frame', 'Cannot mix record and stream receive APIs');
+    }
+    if (chunk.byteLength > 0) {
+      state.entryMode = 'stream';
+    }
 
     try {
       state.decoder.push(
@@ -99,6 +107,11 @@ export class LocalCaptureReceiver {
     if (state.status === 'fault') {
       throw new CaptureTransportError('stopped', 'Capture pipe is faulted');
     }
+    if (state.entryMode === 'stream') {
+      this.failRoute(state);
+      throw new CaptureTransportError('invalid_frame', 'Cannot mix stream and record receive APIs');
+    }
+    state.entryMode = 'record';
     try {
       const frame = decodeCaptureFrame(wire);
       this.acceptDecodedFrame(inputRoute, state, frame);
@@ -119,10 +132,28 @@ export class LocalCaptureReceiver {
       throw new CaptureTransportError('wrong_route', 'Unknown pipe input route');
     }
     const state = this.routes[inputRoute];
-    if (state.status !== 'open') {
+    if (state.status === 'transport_overrun' || state.status === 'fault') {
       return undefined;
     }
     return state.frames.shift();
+  }
+
+  /** Mark a real stream EOF; incomplete records fault the route instead of disappearing. */
+  endOfStream(inputRoute: InputRoute): void {
+    if (!InputRouteSchema.safeParse(inputRoute).success) {
+      throw new CaptureTransportError('wrong_route', 'Unknown pipe input route');
+    }
+    const state = this.routes[inputRoute];
+    if (state.status !== 'open') {
+      return;
+    }
+    try {
+      state.decoder.finish();
+      state.status = 'closed';
+    } catch (error) {
+      this.failRoute(state);
+      throw error;
+    }
   }
 
   status(inputRoute: InputRoute): CapturePipeStatus {
@@ -150,7 +181,12 @@ export class LocalCaptureReceiver {
   }
 
   private newRouteState(): RouteState {
-    return { frames: [], decoder: new CaptureFrameStreamDecoder(), status: 'open' };
+    return {
+      frames: [],
+      decoder: new CaptureFrameStreamDecoder(),
+      status: 'open',
+      entryMode: null,
+    };
   }
 
   private acceptDecodedFrame(
@@ -178,6 +214,12 @@ export class LocalCaptureReceiver {
 
   private stopForOverrun(state: RouteState): void {
     state.status = 'transport_overrun';
+    state.frames.length = 0;
+    state.decoder.reset();
+  }
+
+  private failRoute(state: RouteState): void {
+    state.status = 'fault';
     state.frames.length = 0;
     state.decoder.reset();
   }

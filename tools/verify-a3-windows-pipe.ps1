@@ -70,12 +70,22 @@ try {
     throw 'Named pipe connection did not complete.'
   }
 
-  $client.Write($wire, 0, $wire.Length)
-  $client.Flush()
+  $writeTask = $server.WriteAsync($wire, 0, $wire.Length)
+  if (-not $writeTask.Wait(5000)) {
+    throw 'Timed out writing the synthetic frame from capture server.'
+  }
+  $flushTask = $server.FlushAsync()
+  if (-not $flushTask.Wait(5000)) {
+    throw 'Timed out flushing the synthetic frame from capture server.'
+  }
   $received = [byte[]]::new($wire.Length)
   $totalRead = 0
   while ($totalRead -lt $received.Length) {
-    $read = $server.Read($received, $totalRead, $received.Length - $totalRead)
+    $readTask = $client.ReadAsync($received, $totalRead, $received.Length - $totalRead)
+    if (-not $readTask.Wait(5000)) {
+      throw 'Timed out reading the synthetic frame from the local receiver client.'
+    }
+    $read = $readTask.Result
     if ($read -le 0) {
       throw 'Named pipe closed before the synthetic frame arrived.'
     }

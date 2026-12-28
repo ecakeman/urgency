@@ -148,6 +148,50 @@ describe('A3 bounded capture frame protocol', () => {
     expectErrorCode(() => incomplete.finish(), 'invalid_frame');
   });
 
+  it('reports a half-frame EOF as fault while an intentional close is a distinct stop', () => {
+    const frameWire = encodeCaptureFrame(makeFrame('microphone'));
+    const eofReceiver = new LocalCaptureReceiver({
+      sessionId: 'synthetic-session',
+      sessionGeneration: 12,
+    });
+    expect(eofReceiver.receiveFromPipe('microphone', frameWire.subarray(0, 9))).toBe('accepted');
+    expectErrorCode(() => eofReceiver.endOfStream('microphone'), 'invalid_frame');
+    expect(eofReceiver.status('microphone')).toBe('fault');
+
+    const stoppedReceiver = new LocalCaptureReceiver({
+      sessionId: 'synthetic-session',
+      sessionGeneration: 12,
+    });
+    expect(stoppedReceiver.receiveFromPipe('microphone', frameWire.subarray(0, 9))).toBe(
+      'accepted',
+    );
+    expect(() => stoppedReceiver.close('microphone')).not.toThrow();
+    expect(stoppedReceiver.status('microphone')).toBe('closed');
+  });
+
+  it('rejects mixing record and byte-stream entry points on one route', () => {
+    const frameWire = encodeCaptureFrame(makeFrame('microphone'));
+    const streamFirst = new LocalCaptureReceiver({
+      sessionId: 'synthetic-session',
+      sessionGeneration: 12,
+    });
+    const source = new SyntheticCaptureSource(streamFirst);
+    expect(streamFirst.receiveFromPipe('microphone', frameWire.subarray(0, 1))).toBe('accepted');
+    expectErrorCode(() => source.sendOn('microphone', makeFrame('microphone')), 'invalid_frame');
+    expect(streamFirst.status('microphone')).toBe('fault');
+
+    const recordFirst = new LocalCaptureReceiver({
+      sessionId: 'synthetic-session',
+      sessionGeneration: 12,
+    });
+    expect(recordFirst.receiveRecordFromPipe('microphone', frameWire)).toBe('accepted');
+    expectErrorCode(
+      () => recordFirst.receiveFromPipe('microphone', frameWire.subarray(0, 1)),
+      'invalid_frame',
+    );
+    expect(recordFirst.status('microphone')).toBe('fault');
+  });
+
   it('rejects wrong-route and stale-generation frames at the pipe binding', () => {
     const receiver = new LocalCaptureReceiver({
       sessionId: 'synthetic-session',
@@ -207,5 +251,25 @@ describe('A3 bounded capture frame protocol', () => {
     expect(receiver.receiveFromPipe('microphone', onePipeChunk)).toBe('transport_overrun');
     expect(receiver.pendingCount('microphone')).toBe(0);
     expect(receiver.status('microphone')).toBe('transport_overrun');
+  });
+
+  it('overruns only one route when a full two-frame queue sees the next prefix byte', () => {
+    const receiver = new LocalCaptureReceiver({
+      sessionId: 'synthetic-session',
+      sessionGeneration: 12,
+    });
+    const first = encodeCaptureFrame(makeFrame('microphone', 12, 1n));
+    const second = encodeCaptureFrame(makeFrame('microphone', 12, 2n));
+    const next = encodeCaptureFrame(makeFrame('microphone', 12, 3n));
+
+    expect(receiver.receiveFromPipe('microphone', append(first, second))).toBe('accepted');
+    expect(receiver.pendingCount('microphone')).toBe(2);
+    expect(receiver.receiveFromPipe('microphone', next.subarray(0, 1))).toBe('transport_overrun');
+    expect(receiver.status('microphone')).toBe('transport_overrun');
+
+    const otherRoute = encodeCaptureFrame(makeFrame('systemAudio', 12, 4n));
+    expect(receiver.receiveFromPipe('systemAudio', otherRoute)).toBe('accepted');
+    expect(receiver.status('systemAudio')).toBe('open');
+    expect(receiver.read('systemAudio')?.monotonicTimeNs).toBe(4n);
   });
 });
