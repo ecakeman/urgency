@@ -213,6 +213,7 @@ export class SpeechTransitions {
         segmentEndedUtterances: new Set<string>(),
       };
       this.runtime.turn = turn;
+      turn.startedUtterances.add(key);
       state.status = 'user-speaking';
       this.runtime.pendingRequests.clear();
       turn.finals.push(event);
@@ -280,6 +281,20 @@ export class SpeechTransitions {
       };
     }
     const turn = this.runtime.turn;
+    const utteranceKeys = new Set([
+      ...turn.startedUtterances,
+      ...turn.finals.map(eventKey),
+      ...turn.segmentEndedUtterances,
+    ]);
+    if (
+      [...utteranceKeys].some(
+        (key) =>
+          !turn.segmentEndedUtterances.has(key) ||
+          this.runtime.utterances.get(key)?.final === undefined,
+      )
+    ) {
+      return { status: 'ignored', reason: 'incompleteSpeechTurn' };
+    }
     this.runtime.turn = null;
     for (const key of turn.startedUtterances) this.runtime.retiredUtterances.add(key);
     for (const final of turn.finals) this.runtime.retiredUtterances.add(eventKey(final));

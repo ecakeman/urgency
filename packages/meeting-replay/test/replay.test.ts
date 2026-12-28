@@ -280,6 +280,98 @@ describe('meeting replay processor', () => {
     ).toHaveLength(1);
   });
 
+  it('waits for every utterance in a multi-sentence turn, including a boundary before its final', () => {
+    const harness = makeProcessor(requestOpportunity);
+    harness.apply(sessionStarted());
+    const meetingFinal = systemAudioFinal();
+    const focusRequest = harness.apply(meetingFinal).request!;
+    harness.apply(
+      resultEvent(focusRequest, { kind: 'newFocus', card: cardFor(focusRequest, meetingFinal) }),
+    );
+
+    const firstUtteranceId = 'multi-sentence-utterance-a';
+    const secondUtteranceId = 'multi-sentence-utterance-b';
+    harness.apply(
+      microphoneSpeechStarted({
+        eventId: 'multi-a-start',
+        utteranceId: firstUtteranceId,
+      }),
+    );
+    harness.apply(
+      microphonePartial({
+        eventId: 'multi-a-partial',
+        utteranceId: firstUtteranceId,
+        revision: 1,
+        text: 'The interface test finishes today',
+      }),
+    );
+    const firstFinal = microphoneFinal({
+      eventId: 'multi-a-final',
+      utteranceId: firstUtteranceId,
+      revision: 2,
+      text: 'The interface test finishes today.',
+    });
+    harness.apply(firstFinal);
+
+    harness.apply(
+      microphoneSpeechStarted({
+        eventId: 'multi-b-start',
+        occurredAt: '2026-01-05T09:00:08.000Z',
+        utteranceId: secondUtteranceId,
+      }),
+    );
+    harness.apply(
+      microphonePartial({
+        eventId: 'multi-b-partial',
+        occurredAt: '2026-01-05T09:00:08.100Z',
+        utteranceId: secondUtteranceId,
+        revision: 1,
+        text: 'and rollback observation',
+      }),
+    );
+
+    const firstBoundary = harness.apply(
+      microphoneSegmentEnded({
+        eventId: 'multi-a-boundary',
+        utteranceId: firstUtteranceId,
+      }),
+    );
+    expect(firstBoundary.request).toBeUndefined();
+    expect(firstBoundary.projection?.status).toBe('user-speaking');
+    expect(
+      harness.contexts.filter((context) => context.trigger === 'user-turn-ended'),
+    ).toHaveLength(0);
+
+    const secondBoundary = harness.apply(
+      microphoneSegmentEnded({
+        eventId: 'multi-b-boundary-before-final',
+        utteranceId: secondUtteranceId,
+      }),
+    );
+    expect(secondBoundary.request).toBeUndefined();
+    expect(secondBoundary.projection?.status).toBe('user-speaking');
+
+    const secondFinalEvent = microphoneFinal({
+      eventId: 'multi-b-final-after-boundary',
+      utteranceId: secondUtteranceId,
+      revision: 2,
+      text: 'And rollback observation.',
+    });
+    const secondFinal = harness.apply(secondFinalEvent);
+    expect(secondFinal.request?.requestKind).toBe('continuation');
+    expect(secondFinal.projection?.status).toBe('observing');
+    const userTurnContexts = harness.contexts.filter(
+      (context) => context.trigger === 'user-turn-ended',
+    );
+    expect(userTurnContexts).toHaveLength(1);
+    expect(userTurnContexts[0]?.finals.map((event) => event.utteranceId)).toEqual([
+      firstUtteranceId,
+      secondUtteranceId,
+    ]);
+    expect(secondFinal.request?.sourceIds).toContain(sourceIdForFinal(firstFinal));
+    expect(secondFinal.request?.sourceIds).toContain(sourceIdForFinal(secondFinalEvent));
+  });
+
   it('ignores a late speech-start for a completed utterance without invalidating its continuation', () => {
     const harness = makeProcessor(requestOpportunity);
     harness.apply(sessionStarted());
