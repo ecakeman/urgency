@@ -134,7 +134,7 @@ export class SessionTransitions {
         if (state.status !== 'paused') this.runtime.restoreNormalView();
         return { status: 'applied', cardChange: NO_CARD_CHANGE };
       case 'microphone.speechStarted':
-        return this.speech.beginTurn();
+        return this.speech.beginTurn(event);
       case 'asr.utterance.partial':
         return this.speech.applyPartial(event);
       case 'asr.utterance.final':

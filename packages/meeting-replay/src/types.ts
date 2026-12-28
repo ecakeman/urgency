@@ -66,6 +66,7 @@ export type ApplyResult = {
 export type TurnState = {
   readonly finals: FinalEvent[];
   readonly sources: Source[];
+  readonly startedUtterances: Set<string>;
   readonly segmentEndedUtterances: Set<string>;
 };
 

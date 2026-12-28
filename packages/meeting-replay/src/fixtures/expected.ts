@@ -141,7 +141,7 @@ function requestedStep(
     eventId,
     status: 'applied',
     cardChange: none,
-    trace: [applied, event],
+    trace: [event, applied],
     projection,
     cardProjectionUnchanged: true,
   };
@@ -252,8 +252,7 @@ export const expectedSteps = {
       errorView(1, 'unhealthy-card', 0, 'user-speaking'),
       {
         status: 'ignored',
-        reason: 'inputUnhealthy',
-        change: cardChange('retained', 'unhealthy-card'),
+        reason: 'retiredUtteranceBoundary',
       },
     ),
   ],

@@ -280,6 +280,83 @@ describe('meeting replay processor', () => {
     ).toHaveLength(1);
   });
 
+  it('ignores a late speech-start for a completed utterance without invalidating its continuation', () => {
+    const harness = makeProcessor(requestOpportunity);
+    harness.apply(sessionStarted());
+    const meetingFinal = systemAudioFinal();
+    const focusRequest = harness.apply(meetingFinal).request!;
+    harness.apply(
+      resultEvent(focusRequest, { kind: 'newFocus', card: cardFor(focusRequest, meetingFinal) }),
+    );
+
+    const utteranceId = 'completed-user-utterance';
+    const speechStarted = microphoneSpeechStarted({
+      eventId: 'completed-utterance-speech-started',
+      utteranceId,
+    });
+    harness.apply(speechStarted);
+    harness.apply(microphoneFinal({ eventId: 'completed-utterance-final', utteranceId }));
+    const ended = harness.apply(
+      microphoneSegmentEnded({ eventId: 'completed-utterance-boundary', utteranceId }),
+    );
+    const continuationRequest = ended.request!;
+    expect(continuationRequest.requestKind).toBe('continuation');
+    expect(ended.projection?.status).toBe('observing');
+
+    const lateStart = harness.apply({
+      ...speechStarted,
+      eventId: 'late-speech-start-new-event-id',
+    });
+    expect(lateStart.status).toBe('ignored');
+    expect(lateStart.trace[0]?.reason).toBe('retiredUtterance');
+    expect(lateStart.projection?.status).toBe('observing');
+
+    const continuation = {
+      continuationId: 'late-start-protected-continuation',
+      naturalSupplement: 'The test window remains to be confirmed.',
+      speakableExpression: 'Can we confirm the test window?',
+      sourceIds: continuationRequest.sourceIds,
+      createdAt: completedAt,
+    };
+    const result = harness.apply(
+      resultEvent(continuationRequest, { kind: 'continuation', continuation }),
+    );
+    expect(result.status).toBe('applied');
+    expect(result.cardChange.kind).toBe('continued');
+    expect(result.projection?.view.kind).toBe('continuation');
+  });
+
+  it('retires a speech-start-only identity across pause and resume', () => {
+    const harness = publishInitialCard();
+    const speechStarted = microphoneSpeechStarted({
+      eventId: 'interrupted-open-only-start',
+      utteranceId: 'interrupted-open-only-utterance',
+    });
+    expect(harness.apply(speechStarted).projection?.status).toBe('user-speaking');
+    expect(harness.apply(sessionPaused()).projection?.status).toBe('paused');
+
+    const resume = {
+      ...sessionStarted({ eventId: 'synthetic-resume-event' }),
+      eventId: 'synthetic-resume-event',
+      type: 'session.resumed',
+    } satisfies LocalEvent;
+    expect(harness.apply(resume).projection?.status).toBe('observing');
+
+    const lateStart = harness.apply({ ...speechStarted, eventId: 'late-open-only-new-event-id' });
+    expect(lateStart.status).toBe('ignored');
+    expect(lateStart.trace[0]?.reason).toBe('retiredUtterance');
+    expect(lateStart.projection?.status).toBe('observing');
+
+    const otherUtteranceOnRetiredTask = harness.apply({
+      ...speechStarted,
+      eventId: 'late-other-utterance-on-retired-task',
+      utteranceId: 'different-utterance-on-retired-task',
+    });
+    expect(otherUtteranceOnRetiredTask.status).toBe('ignored');
+    expect(otherUtteranceOnRetiredTask.trace[0]?.reason).toBe('retiredUtterance');
+    expect(otherUtteranceOnRetiredTask.projection?.status).toBe('observing');
+  });
+
   it('does not let a new event ID for an earlier turn boundary finish a later turn', () => {
     const harness = publishInitialCard();
     const firstMicFinal = microphoneFinal({

@@ -13,6 +13,12 @@ import type { ApplyResult, ReplayOpportunity, ReplayTraceEntry, ReplayTrigger } 
 import { NO_CARD_CHANGE } from './types.js';
 
 type FinalEvent = Extract<LocalEvent, { type: 'asr.utterance.final' }>;
+type SpeechIdentity = {
+  inputRoute: 'microphone';
+  taskId: string;
+  taskRotationGeneration: number;
+  utteranceId: string;
+};
 type SegmentEndedEvent = Extract<LocalEvent, { type: 'asr.segment.ended' }>;
 
 function bindSourceMatchesFinal(source: Source, event: FinalEvent): boolean {
@@ -54,7 +60,7 @@ export class SpeechTransitions {
     private readonly requests: RequestTransitions,
   ) {}
 
-  beginTurn(): ApplyResult {
+  beginTurn(event: SpeechIdentity): ApplyResult {
     const state = this.runtime.state;
     if (state === null) return { status: 'ignored', reason: 'noActiveSession' };
     if (state.status === 'ended' || state.status === 'paused') {
@@ -63,12 +69,31 @@ export class SpeechTransitions {
         reason: state.status === 'ended' ? 'terminalSession' : 'sessionPaused',
       };
     }
+    const key = eventKey(event);
+    if (this.runtime.retiredUtterances.has(key) || this.runtime.isTaskRetired(event)) {
+      return { status: 'ignored', reason: 'retiredUtterance' };
+    }
+    if (!this.runtime.isCurrentRouteHealthy(state, 'microphone')) {
+      return { status: 'ignored', reason: 'inputUnhealthy' };
+    }
     if (state.status !== 'user-speaking' || this.runtime.turn === null) {
       this.runtime.turn = {
         finals: [],
         sources: [],
+        startedUtterances: new Set(),
         segmentEndedUtterances: new Set(),
       };
+    }
+    this.runtime.turn.startedUtterances.add(key);
+    const current = this.runtime.utterances.get(key);
+    if (current === undefined) {
+      this.runtime.utterances.set(key, {
+        revision: 0,
+        inputRoute: event.inputRoute,
+        taskId: event.taskId,
+        taskRotationGeneration: event.taskRotationGeneration,
+        utteranceId: event.utteranceId,
+      });
     }
     this.runtime.pendingRequests.clear();
     state.status = 'user-speaking';
@@ -103,7 +128,14 @@ export class SpeechTransitions {
       taskRotationGeneration: event.taskRotationGeneration,
       utteranceId: event.utteranceId,
     });
-    if (event.inputRoute === 'microphone') return this.beginTurn();
+    if (event.inputRoute === 'microphone') {
+      return this.beginTurn({
+        inputRoute: event.inputRoute,
+        taskId: event.taskId,
+        taskRotationGeneration: event.taskRotationGeneration,
+        utteranceId: event.utteranceId,
+      });
+    }
     return { status: 'applied' };
   }
 
@@ -177,6 +209,7 @@ export class SpeechTransitions {
       const turn = this.runtime.turn ?? {
         finals: [],
         sources: [],
+        startedUtterances: new Set<string>(),
         segmentEndedUtterances: new Set<string>(),
       };
       this.runtime.turn = turn;
@@ -248,6 +281,7 @@ export class SpeechTransitions {
     }
     const turn = this.runtime.turn;
     this.runtime.turn = null;
+    for (const key of turn.startedUtterances) this.runtime.retiredUtterances.add(key);
     for (const final of turn.finals) this.runtime.retiredUtterances.add(eventKey(final));
     for (const key of turn.segmentEndedUtterances) this.runtime.retiredUtterances.add(key);
     this.runtime.state.status = 'observing';
