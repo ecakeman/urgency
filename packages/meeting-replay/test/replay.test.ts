@@ -98,7 +98,7 @@ function requestForContext(context: ReplayDecisionContext, serial: number): Mode
     requestId: `synthetic-request-${serial}`,
     requestKind,
     sourceIds: context.sources.map((source) => source.sourceId),
-    createdAt: finalEvent.occurredAt,
+    createdAt: context.trigger === 'user-turn-ended' ? completedAt : finalEvent.occurredAt,
   };
 }
 
@@ -388,6 +388,113 @@ describe('meeting replay processor', () => {
       expect(completion.request?.sourceIds).toContain(sourceIdForFinal(secondFinalEvent));
     },
   );
+
+  it('completes after the earlier sentence final arrives last, preserving speech and source order', () => {
+    const harness = makeProcessor(requestOpportunity);
+    harness.apply(sessionStarted());
+    const meetingFinal = systemAudioFinal();
+    const focusRequest = harness.apply(meetingFinal).request!;
+    harness.apply(
+      resultEvent(focusRequest, { kind: 'newFocus', card: cardFor(focusRequest, meetingFinal) }),
+    );
+
+    const firstUtteranceId = 'late-final-first-utterance';
+    const lastUtteranceId = 'late-final-last-utterance';
+    harness.apply(
+      microphoneSpeechStarted({
+        eventId: 'late-final-first-start',
+        utteranceId: firstUtteranceId,
+        occurredAt: '2026-01-05T09:00:02.000Z',
+      }),
+    );
+    harness.apply(
+      microphonePartial({
+        eventId: 'late-final-first-partial',
+        utteranceId: firstUtteranceId,
+        revision: 1,
+        occurredAt: '2026-01-05T09:00:03.000Z',
+        text: 'I can confirm the test window',
+      }),
+    );
+    harness.apply(
+      microphoneSpeechStarted({
+        eventId: 'late-final-last-start',
+        utteranceId: lastUtteranceId,
+        occurredAt: '2026-01-05T09:00:04.000Z',
+      }),
+    );
+    harness.apply(
+      microphonePartial({
+        eventId: 'late-final-last-partial',
+        utteranceId: lastUtteranceId,
+        revision: 1,
+        occurredAt: '2026-01-05T09:00:05.000Z',
+        text: 'and rollback observation',
+      }),
+    );
+
+    const lastFinal = microphoneFinal({
+      eventId: 'late-final-last-final',
+      utteranceId: lastUtteranceId,
+      occurredAt: '2026-01-05T09:00:06.000Z',
+      text: 'And rollback observation.',
+      startMs: 4_000,
+      endMs: 5_000,
+    });
+    harness.apply(lastFinal);
+    const boundary = harness.apply(
+      microphoneSegmentEnded({
+        eventId: 'late-final-last-boundary',
+        utteranceId: lastUtteranceId,
+        occurredAt: '2026-01-05T09:00:07.000Z',
+      }),
+    );
+    expect(boundary.request).toBeUndefined();
+    expect(boundary.projection?.status).toBe('user-speaking');
+    expect(
+      harness.contexts.filter((context) => context.trigger === 'user-turn-ended'),
+    ).toHaveLength(0);
+
+    const firstFinal = microphoneFinal({
+      eventId: 'late-final-first-final',
+      utteranceId: firstUtteranceId,
+      occurredAt: '2026-01-05T09:00:08.000Z',
+      text: 'I can confirm the test window this afternoon.',
+      startMs: 2_500,
+      endMs: 3_900,
+    });
+    const completion = harness.apply(firstFinal);
+    expect(completion.request?.requestKind).toBe('continuation');
+    expect(completion.projection?.status).toBe('observing');
+
+    const userTurnContexts = harness.contexts.filter(
+      (context) => context.trigger === 'user-turn-ended',
+    );
+    expect(userTurnContexts).toHaveLength(1);
+    expect(userTurnContexts[0]?.finals.map((event) => event.utteranceId)).toEqual([
+      firstUtteranceId,
+      lastUtteranceId,
+    ]);
+    expect(userTurnContexts[0]?.sources.map((source) => source.sourceId)).toEqual([
+      sourceIdForFinal(firstFinal),
+      sourceIdForFinal(lastFinal),
+    ]);
+    expect(userTurnContexts[0]?.sources.map((source) => source.text)).toEqual(
+      userTurnContexts[0]?.finals.map((event) => event.text),
+    );
+    expect(completion.request?.sourceIds).toEqual(
+      userTurnContexts[0]?.sources.map((source) => source.sourceId),
+    );
+
+    const duplicateLateFinal = harness.apply({
+      ...firstFinal,
+      eventId: 'late-final-first-final-replayed',
+    });
+    expect(duplicateLateFinal.status).toBe('ignored');
+    expect(
+      harness.contexts.filter((context) => context.trigger === 'user-turn-ended'),
+    ).toHaveLength(1);
+  });
 
   it('ignores a late speech-start for a completed utterance without invalidating its continuation', () => {
     const harness = makeProcessor(requestOpportunity);

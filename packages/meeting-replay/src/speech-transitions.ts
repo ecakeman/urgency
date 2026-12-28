@@ -9,7 +9,13 @@ import {
 import { deepFreeze, eventIdentityKey, eventKey, stableStringify } from './helpers.js';
 import { RequestTransitions } from './request-transitions.js';
 import { ReplayRuntime } from './runtime.js';
-import type { ApplyResult, ReplayOpportunity, ReplayTraceEntry, ReplayTrigger } from './types.js';
+import type {
+  ApplyResult,
+  ReplayOpportunity,
+  ReplayTraceEntry,
+  ReplayTrigger,
+  TurnState,
+} from './types.js';
 import { NO_CARD_CHANGE } from './types.js';
 
 type FinalEvent = Extract<LocalEvent, { type: 'asr.utterance.final' }>;
@@ -20,6 +26,25 @@ type SpeechIdentity = {
   utteranceId: string;
 };
 type SegmentEndedEvent = Extract<LocalEvent, { type: 'asr.segment.ended' }>;
+type StableTurnSentence = { final: FinalEvent; source: Source };
+
+function stableTurnSentencesInSpeechOrder(turn: TurnState): StableTurnSentence[] {
+  const sentenceByUtterance = new Map<string, StableTurnSentence>();
+  const startOrder = new Map([...turn.startedUtterances].map((key, index) => [key, index]));
+  turn.finals.forEach((final, index) => {
+    const source = turn.sources[index];
+    if (source !== undefined) sentenceByUtterance.set(eventKey(final), { final, source });
+  });
+  // Final delivery may be out of order; session-monotonic offsets recover speech order.
+  return [...sentenceByUtterance.entries()]
+    .sort(
+      ([leftKey, left], [rightKey, right]) =>
+        left.final.startMs - right.final.startMs ||
+        (startOrder.get(leftKey) ?? Number.MAX_SAFE_INTEGER) -
+          (startOrder.get(rightKey) ?? Number.MAX_SAFE_INTEGER),
+    )
+    .map(([, sentence]) => sentence);
+}
 
 function bindSourceMatchesFinal(source: Source, event: FinalEvent): boolean {
   if (
@@ -218,8 +243,14 @@ export class SpeechTransitions {
       this.runtime.pendingRequests.clear();
       turn.finals.push(event);
       turn.sources.push(source);
+      const latestUtterance = [...turn.startedUtterances].at(-1);
+      const everyUtteranceIsStable = [...turn.startedUtterances].every(
+        (utteranceKey) => this.runtime.utterances.get(utteranceKey)?.final !== undefined,
+      );
       if (
-        turn.segmentEndedUtterances.has(key) &&
+        latestUtterance !== undefined &&
+        turn.segmentEndedUtterances.has(latestUtterance) &&
+        everyUtteranceIsStable &&
         this.runtime.isCurrentRouteHealthy(state, 'microphone')
       ) {
         return this.completeTurn(trace);
@@ -286,26 +317,34 @@ export class SpeechTransitions {
     }
     const turn = this.runtime.turn;
     const latestUtterance = [...turn.startedUtterances].at(-1);
+    const orderedSentences = stableTurnSentencesInSpeechOrder(turn);
     if (
       latestUtterance === undefined ||
       !turn.segmentEndedUtterances.has(latestUtterance) ||
-      [...turn.startedUtterances].some(
-        (key) => this.runtime.utterances.get(key)?.final === undefined,
-      )
+      orderedSentences.length !== turn.startedUtterances.size
     ) {
       return { status: 'ignored', reason: 'incompleteSpeechTurn' };
     }
     this.runtime.turn = null;
+    for (const { final } of orderedSentences) {
+      this.runtime.retiredUtterances.add(eventKey(final));
+    }
     for (const key of turn.startedUtterances) this.runtime.retiredUtterances.add(key);
-    for (const final of turn.finals) this.runtime.retiredUtterances.add(eventKey(final));
     for (const key of turn.segmentEndedUtterances) this.runtime.retiredUtterances.add(key);
     this.runtime.state.status = 'observing';
     this.runtime.restoreNormalView();
+    const latestObservedFinal = orderedSentences.reduce(
+      (latest, sentence) =>
+        Date.parse(sentence.final.occurredAt) > Date.parse(latest.occurredAt)
+          ? sentence.final
+          : latest,
+      orderedSentences[0]!.final,
+    );
     return this.evaluateOpportunity(
       'user-turn-ended',
-      turn.finals,
-      turn.sources,
-      turn.finals.at(-1)!,
+      orderedSentences.map(({ final }) => final),
+      orderedSentences.map(({ source }) => source),
+      latestObservedFinal,
       trace,
     );
   }
