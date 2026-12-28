@@ -289,6 +289,32 @@ describe('synthetic local session store', () => {
     );
   });
 
+  it('requires both transcript routes to bind a source to a saved stable final', () => {
+    const store = openStore();
+    addSession(store);
+    const systemSource = sourceForFinal(systemFinal());
+    const microphoneSource = sourceForFinal(microphoneFinal());
+
+    expect(() => store.saveSource(systemSource)).toThrow(SessionStoreError);
+    expect(() => store.saveSource(microphoneSource)).toThrow(SessionStoreError);
+
+    const supplement: Source = {
+      formatVersion: CONTRACT_FORMAT_VERSION,
+      sourceId: 'synthetic-user-supplement-a',
+      sessionId: 'synthetic-session-a',
+      sessionGeneration: 1,
+      text: 'A user provided a separate synthetic clarification.',
+      availability: 'available',
+      sourceKind: 'userSupplement',
+      locator: { kind: 'userEntry', entryId: 'synthetic-entry-supplement-a', occurredAt: laterAt },
+      attribution: { kind: 'user', actorId: 'synthetic-user' },
+      fidelity: 'verbatim',
+      authorizationStatus: 'authorized',
+    };
+    expect(store.saveSource(supplement)).toEqual(supplement);
+    expect(store.getSources('synthetic-session-a', 1)).toEqual([supplement]);
+  });
+
   it('appends a continuation to the current card and archives the prior focus transactionally', () => {
     const store = openStore();
     addSession(store);
@@ -350,6 +376,108 @@ describe('synthetic local session store', () => {
     expect(
       reopened.getCurrentCard(meetingEvent.sessionId, meetingEvent.sessionGeneration)?.cardId,
     ).toBe(nextCard.cardId);
+  });
+
+  it('moves recovery to a new current focus and persists that pointer after reopening', () => {
+    const store = openStore();
+    addSession(store);
+    const firstEvent = systemFinal();
+    const firstSource = sourceForFinal(firstEvent);
+    store.saveStableFinal(firstEvent, firstSource);
+    const firstCard = responseCard(firstEvent, firstSource);
+    store.saveResponseCard(firstCard);
+    const continued = store.appendContinuation(firstCard.cardId, {
+      continuationId: 'synthetic-continuation-recovery-a',
+      naturalSupplement: 'The owner still needs confirmation.',
+      speakableExpression: 'Who can confirm ownership?',
+      sourceIds: [firstSource.sourceId],
+      createdAt: laterAt,
+    });
+    const firstRecovery = {
+      sessionId: firstEvent.sessionId,
+      sessionGeneration: firstEvent.sessionGeneration,
+      savedAt: continued.updatedAt,
+      status: 'observing' as const,
+      currentCardId: continued.cardId,
+      focusGeneration: continued.focusGeneration,
+    };
+    store.saveRecoveryState(firstRecovery);
+
+    const secondEvent = systemFinal({
+      eventId: 'synthetic-system-final-focus-two',
+      utteranceId: 'synthetic-system-utterance-focus-two',
+      occurredAt: latestAt,
+      text: 'A later synthetic focus replaces the first one.',
+    });
+    const secondSource = sourceForFinal(secondEvent);
+    store.saveStableFinal(secondEvent, secondSource);
+    const secondCard = responseCard(secondEvent, secondSource, {
+      cardId: 'synthetic-card-focus-two',
+      focusGeneration: 2,
+    });
+    store.saveResponseCard(secondCard);
+
+    expect(store.getCurrentCard(firstEvent.sessionId, firstEvent.sessionGeneration)?.cardId).toBe(
+      secondCard.cardId,
+    );
+    expect(store.getRecoveryState(firstEvent.sessionId, firstEvent.sessionGeneration)).toEqual({
+      ...firstRecovery,
+      savedAt: secondCard.updatedAt,
+      currentCardId: secondCard.cardId,
+      focusGeneration: secondCard.focusGeneration,
+    });
+
+    store.close();
+    const reopened = openStore();
+    expect(
+      reopened.getCurrentCard(firstEvent.sessionId, firstEvent.sessionGeneration)?.cardId,
+    ).toBe(secondCard.cardId);
+    expect(reopened.getRecoveryState(firstEvent.sessionId, firstEvent.sessionGeneration)).toEqual({
+      ...firstRecovery,
+      savedAt: secondCard.updatedAt,
+      currentCardId: secondCard.cardId,
+      focusGeneration: secondCard.focusGeneration,
+    });
+    expect(reopened.getCard(firstCard.cardId)?.continuations).toEqual(continued.continuations);
+  });
+
+  it('rejects an old card snapshot without reactivating it or losing its continuation', () => {
+    const store = openStore();
+    addSession(store);
+    const firstEvent = systemFinal();
+    const firstSource = sourceForFinal(firstEvent);
+    store.saveStableFinal(firstEvent, firstSource);
+    const firstCard = responseCard(firstEvent, firstSource);
+    store.saveResponseCard(firstCard);
+    const continued = store.appendContinuation(firstCard.cardId, {
+      continuationId: 'synthetic-continuation-stale-snapshot-a',
+      naturalSupplement: 'The owner still needs confirmation.',
+      speakableExpression: 'Who can confirm ownership?',
+      sourceIds: [firstSource.sourceId],
+      createdAt: laterAt,
+    });
+
+    const secondEvent = systemFinal({
+      eventId: 'synthetic-system-final-after-continuation',
+      utteranceId: 'synthetic-system-utterance-after-continuation',
+      occurredAt: latestAt,
+      text: 'A later synthetic focus replaces the first one.',
+    });
+    const secondSource = sourceForFinal(secondEvent);
+    store.saveStableFinal(secondEvent, secondSource);
+    const secondCard = responseCard(secondEvent, secondSource, {
+      cardId: 'synthetic-card-after-continuation',
+      focusGeneration: 2,
+    });
+    store.saveResponseCard(secondCard);
+
+    const before = store.getCards(firstEvent.sessionId, firstEvent.sessionGeneration);
+    expect(() => store.saveResponseCard(firstCard)).toThrow(SessionStoreError);
+    expect(store.getCards(firstEvent.sessionId, firstEvent.sessionGeneration)).toEqual(before);
+    expect(store.getCurrentCard(firstEvent.sessionId, firstEvent.sessionGeneration)?.cardId).toBe(
+      secondCard.cardId,
+    );
+    expect(store.getCard(firstCard.cardId)?.continuations).toEqual(continued.continuations);
   });
 
   it('keeps corrections independent and persists source-labeled summary and minimal recovery state', () => {
@@ -489,5 +617,38 @@ describe('synthetic local session store', () => {
     const afterClear = openStore();
     expect(afterClear.listSessions()).toEqual([]);
     expect(afterClear.listUsageOutbox()).toEqual(retainedOutbox);
+  });
+
+  it('rejects undefined usage metrics while preserving zero, idempotency, and confirmation removal', () => {
+    const store = openStore();
+    const invalid = {
+      operationId: 'synthetic-operation-undefined',
+      leaseId: 'synthetic-lease-undefined',
+      usage: { inputTokens: undefined },
+      createdAt: laterAt,
+    };
+    expect(() => store.recordUsageOutbox(invalid)).toThrow(SessionStoreError);
+    expect(() =>
+      store.recordUsageOutbox({
+        ...invalid,
+        operationId: 'synthetic-operation-partly-undefined',
+        usage: { inputTokens: undefined, outputTokens: 0 },
+      }),
+    ).toThrow(SessionStoreError);
+    expect(store.listUsageOutbox()).toEqual([]);
+
+    const valid = {
+      operationId: 'synthetic-operation-zero-usage',
+      leaseId: 'synthetic-lease-zero-usage',
+      usage: { inputTokens: 0 },
+      createdAt: laterAt,
+    };
+    const saved = { ...valid, sendStatus: 'pending' as const };
+    expect(store.recordUsageOutbox(valid)).toEqual(saved);
+    expect(store.recordUsageOutbox(valid)).toEqual(saved);
+    expect(store.listUsageOutbox()).toEqual([saved]);
+    expect(store.confirmUsageReported(valid.operationId)).toBe(true);
+    expect(store.confirmUsageReported(valid.operationId)).toBe(false);
+    expect(store.listUsageOutbox()).toEqual([]);
   });
 });
