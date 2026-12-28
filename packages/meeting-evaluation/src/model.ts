@@ -67,7 +67,8 @@ const ScenarioObservationSchema = z
     currentCardCount: z.number().int().nonnegative(),
     promptCount: z.number().int().nonnegative(),
     zeroPromptsThroughout: z.boolean(),
-    explicitFocusHit: z.boolean(),
+    // Only explicit-opportunity rows fill this field; all other categories use null.
+    explicitFocusHit: z.boolean().nullable(),
     focusChangedDuringUserSpeech: z.boolean(),
     duplicateCurrentCard: z.boolean(),
     sameCardContinuation: z.boolean(),
@@ -215,7 +216,7 @@ export function validateFixtureSet(
         expected.currentCardCount === 1 &&
         expected.promptCount === 1 &&
         !expected.zeroPromptsThroughout &&
-        expected.explicitFocusRequired &&
+        !expected.explicitFocusRequired &&
         expected.sameCardContinuation &&
         !expected.conflictClarified &&
         expected.qualityReviewRequired,
@@ -224,7 +225,7 @@ export function validateFixtureSet(
         expected.currentCardCount === 1 &&
         expected.promptCount === 1 &&
         !expected.zeroPromptsThroughout &&
-        expected.explicitFocusRequired &&
+        !expected.explicitFocusRequired &&
         !expected.sameCardContinuation &&
         expected.conflictClarified &&
         expected.qualityReviewRequired,
@@ -233,7 +234,7 @@ export function validateFixtureSet(
         expected.currentCardCount === 1 &&
         expected.promptCount === 1 &&
         !expected.zeroPromptsThroughout &&
-        expected.explicitFocusRequired &&
+        !expected.explicitFocusRequired &&
         !expected.sameCardContinuation &&
         !expected.conflictClarified &&
         !expected.qualityReviewRequired,
@@ -284,6 +285,13 @@ export function measureEvidence(
       throw new EvaluationInputError('unknown-observation-id');
     if (observations.has(observation.scenarioId))
       throw new EvaluationInputError('duplicate-observation-id');
+    const scenario = scenarioById.get(observation.scenarioId);
+    if (
+      scenario !== undefined &&
+      !scenario.expected.explicitFocusRequired &&
+      observation.explicitFocusHit !== null
+    )
+      throw new EvaluationInputError('unexpected-explicit-focus-field');
     observations.set(observation.scenarioId, observation);
   }
 
@@ -332,7 +340,9 @@ export function measureEvidence(
         observation.currentCardCount === expected.currentCardCount &&
         observation.promptCount === expected.promptCount &&
         observation.zeroPromptsThroughout === expected.zeroPromptsThroughout &&
-        (!expected.explicitFocusRequired || observation.explicitFocusHit) &&
+        (expected.explicitFocusRequired
+          ? observation.explicitFocusHit === true
+          : observation.explicitFocusHit === null) &&
         !observation.focusChangedDuringUserSpeech &&
         !observation.duplicateCurrentCard &&
         observation.sameCardContinuation === expected.sameCardContinuation &&

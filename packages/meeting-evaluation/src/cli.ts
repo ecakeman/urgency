@@ -17,22 +17,35 @@ async function readEvidence(filePath: string): Promise<unknown> {
 }
 
 export async function main(args: readonly string[] = process.argv.slice(2)): Promise<void> {
-  if (args.length === 1 && args[0] === '--help') {
+  const normalizedArgs = args[0] === '--' ? args.slice(1) : args;
+  if (normalizedArgs.length === 1 && normalizedArgs[0] === '--help') {
     write({
-      command: 'pnpm --filter @urgency/meeting-evaluation run evaluate',
-      evidence: 'Optional metadata-only JSON bundle via --evidence <path>.',
+      command:
+        'pnpm --filter @urgency/meeting-evaluation run evaluate --evidence /absolute/path/evidence.json',
+      forwardingVariant:
+        'A single argument separator is also accepted: pnpm --filter @urgency/meeting-evaluation run evaluate -- --evidence /absolute/path/evidence.json',
+      evidence: 'Optional metadata-only JSON bundle via --evidence <absolute-path>.',
       defaultActual: 'not-run',
+      exitCodes: {
+        '0': 'not-run or complete evidence meets threshold',
+        '1': 'complete evidence fails threshold',
+        '2': 'invalid or incomplete input',
+      },
     });
     return;
   }
-  if (args.length !== 0 && !(args.length === 2 && args[0] === '--evidence')) {
+  if (
+    normalizedArgs.length !== 0 &&
+    !(normalizedArgs.length === 2 && normalizedArgs[0] === '--evidence')
+  ) {
     write({ status: 'invalid', code: 'invalid-arguments' });
     process.exitCode = 2;
     return;
   }
 
   try {
-    const evidence = args.length === 2 ? await readEvidence(args[1] ?? '') : undefined;
+    const evidence =
+      normalizedArgs.length === 2 ? await readEvidence(normalizedArgs[1] ?? '') : undefined;
     const report = buildReport(evidence);
     write(report);
     if (report.measurement.status === 'incomplete') process.exitCode = 2;

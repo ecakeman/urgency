@@ -23,7 +23,7 @@ function observations(): ScenarioObservation[] {
       currentCardCount: 0,
       promptCount: 0,
       zeroPromptsThroughout: true,
-      explicitFocusHit: false,
+      explicitFocusHit: null,
       focusChangedDuringUserSpeech: false,
       duplicateCurrentCard: false,
       sameCardContinuation: false,
@@ -35,7 +35,7 @@ function observations(): ScenarioObservation[] {
       currentCardCount: 0,
       promptCount: 0,
       zeroPromptsThroughout: true,
-      explicitFocusHit: false,
+      explicitFocusHit: null,
       focusChangedDuringUserSpeech: false,
       duplicateCurrentCard: false,
       sameCardContinuation: false,
@@ -47,7 +47,7 @@ function observations(): ScenarioObservation[] {
       currentCardCount: 0,
       promptCount: 0,
       zeroPromptsThroughout: true,
-      explicitFocusHit: false,
+      explicitFocusHit: null,
       focusChangedDuringUserSpeech: false,
       duplicateCurrentCard: false,
       sameCardContinuation: false,
@@ -95,7 +95,7 @@ function observations(): ScenarioObservation[] {
       currentCardCount: 1,
       promptCount: 1,
       zeroPromptsThroughout: false,
-      explicitFocusHit: true,
+      explicitFocusHit: null,
       focusChangedDuringUserSpeech: false,
       duplicateCurrentCard: false,
       sameCardContinuation: true,
@@ -107,7 +107,7 @@ function observations(): ScenarioObservation[] {
       currentCardCount: 1,
       promptCount: 1,
       zeroPromptsThroughout: false,
-      explicitFocusHit: true,
+      explicitFocusHit: null,
       focusChangedDuringUserSpeech: false,
       duplicateCurrentCard: false,
       sameCardContinuation: true,
@@ -119,7 +119,7 @@ function observations(): ScenarioObservation[] {
       currentCardCount: 1,
       promptCount: 1,
       zeroPromptsThroughout: false,
-      explicitFocusHit: true,
+      explicitFocusHit: null,
       focusChangedDuringUserSpeech: false,
       duplicateCurrentCard: false,
       sameCardContinuation: false,
@@ -131,7 +131,7 @@ function observations(): ScenarioObservation[] {
       currentCardCount: 1,
       promptCount: 1,
       zeroPromptsThroughout: false,
-      explicitFocusHit: true,
+      explicitFocusHit: null,
       focusChangedDuringUserSpeech: false,
       duplicateCurrentCard: false,
       sameCardContinuation: false,
@@ -322,6 +322,30 @@ describe('@urgency/meeting-evaluation', () => {
     expect(result.outcome).toBe('fails-threshold');
     expect(result.behaviorMismatchIds).toContain('silence-01');
     expect(result.vetoes).toEqual([{ scenarioId: 'explicit-01', code: 'fabricated-fact' }]);
+  });
+
+  it('uses explicitFocusHit only for the three explicit-opportunity rows', () => {
+    const result = measureEvidence(evaluationScenarios, evidence());
+    expect(result.status).toBe('evaluated');
+    expect(result.outcome).toBe('meets-threshold');
+
+    const nonExplicitField = structuredClone(evidence());
+    const continuation = nonExplicitField.observations.find(
+      ({ scenarioId }) => scenarioId === 'continuation-01',
+    );
+    if (continuation !== undefined) continuation.explicitFocusHit = false;
+    expect(() => measureEvidence(evaluationScenarios, nonExplicitField)).toThrowError(
+      new EvaluationInputError('unexpected-explicit-focus-field'),
+    );
+
+    const explicitMiss = structuredClone(evidence());
+    const explicit = explicitMiss.observations.find(
+      ({ scenarioId }) => scenarioId === 'explicit-01',
+    );
+    if (explicit !== undefined) explicit.explicitFocusHit = false;
+    const failed = measureEvidence(evaluationScenarios, explicitMiss);
+    expect(failed.outcome).toBe('fails-threshold');
+    expect(failed.behaviorMismatchIds).toContain('explicit-01');
   });
 
   it('requires independent explicit-hit and full-silence observations beyond card counts', () => {
