@@ -232,4 +232,38 @@ describe('meeting session', () => {
     expect(calls).toBe(2);
     expect(session.getNodeSnapshot().currentCard).not.toBeNull();
   });
+
+  it('moves a resolved focus to Node history when a later focus is published', async () => {
+    const session = createMeetingSession();
+    await session.apply(started());
+    await session.apply(
+      final(
+        'systemAudio',
+        'history-final-1',
+        1,
+        'history-utterance-1',
+        '请你确认第一项回滚负责人，可以吗？',
+      ),
+    );
+    await session.waitForIdle();
+    const first = session.getNodeSnapshot().currentCard;
+    expect(first).not.toBeNull();
+
+    await session.apply(
+      final(
+        'systemAudio',
+        'history-final-2',
+        3,
+        'history-utterance-2',
+        '请你确认第二项上线日期，可以吗？',
+      ),
+    );
+    await session.waitForIdle();
+    const snapshot = session.getNodeSnapshot();
+    expect(snapshot.currentCard?.cardId).not.toBe(first?.cardId);
+    expect(snapshot.history.map(({ cardId, status }) => ({ cardId, status }))).toEqual([
+      { cardId: first?.cardId, status: 'historical' },
+    ]);
+    expect(session.getRendererState()?.history).toHaveLength(1);
+  });
 });
