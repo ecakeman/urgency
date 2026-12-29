@@ -1,0 +1,383 @@
+import { describe, expect, it } from 'vitest';
+import {
+  RealtimeAsrSession,
+  type AsrLease,
+  type AsrWebSocket,
+  type AudioFrame,
+  type WebSocketEvent,
+} from '../src/index.js';
+
+class ManualClock {
+  nowMs = 1_000;
+  private nextId = 1;
+  private timers = new Map<number, { at: number; callback: () => void; interval?: number }>();
+
+  now(): number {
+    return this.nowMs;
+  }
+
+  setTimeout(callback: () => void, delayMs: number): number {
+    const id = this.nextId++;
+    this.timers.set(id, { at: this.nowMs + delayMs, callback });
+    return id;
+  }
+
+  clearTimeout(handle: unknown): void {
+    this.timers.delete(handle as number);
+  }
+
+  setInterval(callback: () => void, interval: number): number {
+    const id = this.nextId++;
+    this.timers.set(id, { at: this.nowMs + interval, callback, interval });
+    return id;
+  }
+
+  clearInterval(handle: unknown): void {
+    this.timers.delete(handle as number);
+  }
+
+  advance(ms: number): void {
+    const target = this.nowMs + ms;
+    while (true) {
+      const due = [...this.timers.entries()]
+        .filter(([, timer]) => timer.at <= target)
+        .sort(([, left], [, right]) => left.at - right.at)[0];
+      if (!due) break;
+      const [id, timer] = due;
+      this.nowMs = timer.at;
+      if (timer.interval === undefined) this.timers.delete(id);
+      else timer.at += timer.interval;
+      timer.callback();
+    }
+    this.nowMs = target;
+  }
+}
+
+class FakeSocket implements AsrWebSocket {
+  readyState = 0;
+  bufferedAmount = 0;
+  readonly sent: Array<string | Uint8Array> = [];
+  onopen?: (event: WebSocketEvent) => void;
+  onmessage?: (event: WebSocketEvent) => void;
+  onerror?: (event: WebSocketEvent) => void;
+  onclose?: (event: WebSocketEvent) => void;
+  slow = false;
+  private pending: Array<() => void> = [];
+
+  send(data: string | Uint8Array): void | PromiseLike<void> {
+    this.sent.push(data);
+    if (!this.slow || typeof data === 'string') return;
+    return new Promise<void>((resolve) => this.pending.push(resolve));
+  }
+
+  close(code = 1000, reason = ''): void {
+    this.readyState = 3;
+    this.onclose?.({ code, reason });
+  }
+
+  open(): void {
+    this.readyState = 1;
+    this.onopen?.({});
+  }
+
+  message(data: unknown): void {
+    this.onmessage?.({ data });
+  }
+
+  fail(): void {
+    this.onerror?.({});
+  }
+
+  drain(): void {
+    const pending = this.pending.splice(0);
+    for (const resolve of pending) resolve();
+  }
+}
+
+const lease = (service: AsrLease['service'] = 'asr31', suffix = 'one'): AsrLease => ({
+  leaseId: 'lease-' + suffix,
+  credential: 'secret-' + suffix,
+  expiresAt: '2030-01-01T00:00:00.000Z',
+  service,
+});
+
+const frame = (route: AudioFrame['inputRoute'], generation = 7): AudioFrame => ({
+  inputRoute: route,
+  sessionGeneration: generation,
+  pcm: new Uint8Array(3_200),
+});
+
+const taskStarted = (taskId: string) =>
+  JSON.stringify({ header: { task_id: taskId, event: 'task-started' }, payload: {} });
+const taskFinished = (taskId: string, usage: unknown) =>
+  JSON.stringify({ header: { task_id: taskId, event: 'task-finished' }, payload: { usage } });
+const result = (taskId: string, sentence: Record<string, unknown>) =>
+  JSON.stringify({
+    header: { task_id: taskId, event: 'result-generated' },
+    payload: { output: { sentence } },
+  });
+
+function setup(clock = new ManualClock()) {
+  const sockets: FakeSocket[] = [];
+  const events: unknown[] = [];
+  const diagnostics: unknown[] = [];
+  const usage: unknown[] = [];
+  let sequence = 0;
+  const session = new RealtimeAsrSession({
+    sessionId: 'session-1',
+    sessionGeneration: 7,
+    sessionStartedAtMs: 1_000,
+    endpoint: 'wss://example.invalid/asr',
+    region: 'cn-beijing',
+    clock,
+    idFactory: () => 'id-' + String(++sequence),
+    webSocketFactory: () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket;
+    },
+    onEvent: (event) => events.push(event),
+    onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+    onUsage: (report) => {
+      usage.push(report);
+    },
+    overlapMs: 30_000,
+  });
+  return { clock, sockets, events, diagnostics, usage, session };
+}
+
+describe('realtime ASR adapter', () => {
+  it('waits for task-started, maps result events, and never invents a segment boundary', async () => {
+    const { sockets, events, session } = setup();
+    const task = session.startRoute('microphone', lease());
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]?.sent).toHaveLength(0);
+    session.sendFrame(frame('microphone'));
+    expect(sockets[0]?.sent).toHaveLength(0);
+
+    sockets[0]?.open();
+    expect(sockets[0]?.sent).toHaveLength(1);
+    expect(typeof sockets[0]?.sent[0]).toBe('string');
+    sockets[0]?.message(taskStarted(task.taskId));
+    session.sendFrame(frame('microphone'));
+    expect(sockets[0]?.sent).toHaveLength(2);
+    expect(sockets[0]?.sent[1]).toBeInstanceOf(Uint8Array);
+
+    sockets[0]?.message(
+      result(task.taskId, {
+        sentence_id: 1,
+        begin_time: 10,
+        end_time: null,
+        text: '正在讨论',
+        sentence_end: false,
+        heartbeat: false,
+      }),
+    );
+    sockets[0]?.message(
+      result(task.taskId, {
+        sentence_id: 1,
+        begin_time: 10,
+        end_time: 25,
+        text: '正在讨论预算',
+        sentence_end: true,
+        heartbeat: false,
+      }),
+    );
+    expect(events).toHaveLength(2);
+    expect((events[0] as { type: string }).type).toBe('asr.utterance.partial');
+    expect((events[1] as { type: string }).type).toBe('asr.utterance.final');
+    expect((events[1] as { startMs: number; endMs: number }).startMs).toBe(10);
+    expect((events[1] as { startMs: number; endMs: number }).endMs).toBe(25);
+    expect(events.some((event) => (event as { type?: string }).type === 'asr.segment.ended')).toBe(
+      false,
+    );
+  });
+
+  it('keeps a single session timeline through 30 second overlap and reports each final usage separately', async () => {
+    const { clock, sockets, events, usage, session } = setup();
+    const oldTask = session.startRoute('systemAudio', lease('asr31', 'old'));
+    sockets[0]?.open();
+    sockets[0]?.message(taskStarted(oldTask.taskId));
+    clock.advance(30_000);
+    const newTask = session.rotateRoute('systemAudio', lease('asr31', 'new'));
+    sockets[1]?.open();
+    sockets[1]?.message(taskStarted(newTask.taskId));
+    await Promise.resolve();
+    session.sendFrame(frame('systemAudio'));
+    expect(sockets[0]?.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(1);
+    expect(sockets[1]?.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(1);
+    sockets[0]?.message(
+      result(oldTask.taskId, {
+        sentence_id: 1,
+        begin_time: 100,
+        end_time: 120,
+        text: '旧',
+        sentence_end: true,
+      }),
+    );
+    sockets[1]?.message(
+      result(newTask.taskId, {
+        sentence_id: 1,
+        begin_time: 10,
+        end_time: 20,
+        text: '新',
+        sentence_end: true,
+      }),
+    );
+    const oldEvent = events.find(
+      (event) => (event as { taskId?: string }).taskId === oldTask.taskId,
+    ) as { startMs: number; endMs: number } | undefined;
+    const newEvent = events.find(
+      (event) => (event as { taskId?: string }).taskId === newTask.taskId,
+    ) as { startMs: number; endMs: number } | undefined;
+    expect(oldEvent).toMatchObject({ startMs: 100, endMs: 120 });
+    expect(newEvent).toMatchObject({ startMs: 30010, endMs: 30020 });
+    clock.advance(30_000);
+    expect(JSON.parse(String(sockets[0]?.sent.at(-1))).header.action).toBe('finish-task');
+    sockets[0]?.message(
+      taskFinished(oldTask.taskId, { input_tokens: 10, output_tokens: 2, total_tokens: 12 }),
+    );
+    sockets[1]?.message(
+      taskFinished(newTask.taskId, { input_tokens: 11, output_tokens: 3, total_tokens: 14 }),
+    );
+    await Promise.resolve();
+    expect(usage).toHaveLength(2);
+    expect(new Set((usage as Array<{ taskId: string }>).map((entry) => entry.taskId)).size).toBe(2);
+  });
+
+  it('isolates a slow task at the two frame bound and keeps a separate route alive', () => {
+    const { sockets, diagnostics, session } = setup();
+    const microphoneTask = session.startRoute('microphone', lease('asr31', 'mic'));
+    const systemTask = session.startRoute('systemAudio', lease('asr31', 'sys'));
+    sockets[0]!.slow = true;
+    sockets[0]!.open();
+    sockets[1]!.open();
+    sockets[0]!.message(taskStarted(microphoneTask.taskId));
+    sockets[1]!.message(taskStarted(systemTask.taskId));
+    session.sendFrame(frame('microphone'));
+    session.sendFrame(frame('microphone'));
+    session.sendFrame(frame('microphone'));
+    session.sendFrame(frame('systemAudio'));
+    expect(sockets[1]!.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(1);
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: 'task_backpressure', inputRoute: 'microphone' }),
+    );
+  });
+
+  it('drops stale, paused, and post-stop frames without replaying them', () => {
+    const { diagnostics, sockets, session } = setup();
+    const task = session.startRoute('microphone', lease());
+    sockets[0]!.open();
+    sockets[0]!.message(taskStarted(task.taskId));
+    session.sendFrame(frame('microphone', 8));
+    session.pause();
+    session.sendFrame(frame('microphone'));
+    session.emergencyStop();
+    session.sendFrame(frame('microphone'));
+    expect(diagnostics).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'stale_generation' }),
+        expect.objectContaining({ code: 'session_paused' }),
+        expect.objectContaining({ code: 'stopped' }),
+      ]),
+    );
+    expect(sockets[0]!.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(0);
+  });
+
+  it('keeps the replacement task alive when the old overlap socket disconnects', async () => {
+    const { clock, sockets, diagnostics, session } = setup();
+    const oldTask = session.startRoute('microphone', lease('asr31', 'old-disconnect'));
+    sockets[0]!.open();
+    sockets[0]!.message(taskStarted(oldTask.taskId));
+    const newTask = session.rotateRoute('microphone', lease('asr31', 'new-disconnect'));
+    sockets[1]!.open();
+    sockets[1]!.message(taskStarted(newTask.taskId));
+    await Promise.resolve();
+    sockets[0]!.close(1006, 'network');
+    session.sendFrame(frame('microphone'));
+    expect(sockets[1]!.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(1);
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: 'socket_disconnected', taskId: oldTask.taskId }),
+    );
+    clock.advance(30_000);
+    expect(session.activeTaskCount('microphone')).toBe(1);
+  });
+
+  it('does not turn a final sentence into a paragraph boundary when its time range is invalid', () => {
+    const { sockets, events, diagnostics, session } = setup();
+    const task = session.startRoute('microphone', lease());
+    sockets[0]!.open();
+    sockets[0]!.message(taskStarted(task.taskId));
+    sockets[0]!.message(
+      result(task.taskId, {
+        sentence_id: 1,
+        begin_time: 3,
+        end_time: null,
+        text: '稳定句',
+        sentence_end: true,
+      }),
+    );
+    expect(events).toHaveLength(0);
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({
+        code: 'provider_protocol',
+        detail: 'final_result_missing_time_range',
+      }),
+    );
+  });
+
+  it('renews from an absolute expiresAt and keeps the old lease task until replacement is ready', async () => {
+    const clock = new ManualClock();
+    const { sockets } = setup(clock);
+    let acquired = 0;
+    const withProvider = new RealtimeAsrSession({
+      sessionId: 'session-1',
+      sessionGeneration: 7,
+      sessionStartedAtMs: 1_000,
+      endpoint: 'wss://example.invalid/asr',
+      region: 'cn-beijing',
+      clock,
+      idFactory: (() => {
+        let n = 0;
+        return () => 'renew-' + String(++n);
+      })(),
+      webSocketFactory: () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      leaseProvider: {
+        acquire: async () => {
+          acquired += 1;
+          return lease('asr31', 'renewed');
+        },
+      },
+      onEvent: () => undefined,
+      renewBeforeMs: 5_000,
+    });
+    const initial = { ...lease('asr31', 'expiring'), expiresAt: '1970-01-01T00:00:40.000Z' };
+    withProvider.startRoute('microphone', initial);
+    sockets[0]!.open();
+    sockets[0]!.message(taskStarted('renew-1'));
+    clock.advance(36_000);
+    withProvider.tick();
+    await Promise.resolve();
+    expect(acquired).toBe(1);
+    expect(sockets).toHaveLength(2);
+    expect(withProvider.activeTaskCount('microphone')).toBe(2);
+  });
+
+  it('uses only final duration for an asr30 task and ignores heartbeat results', async () => {
+    const { sockets, usage, session } = setup();
+    const task = session.startRoute('microphone', lease('asr30', 'duration'));
+    sockets[0]!.open();
+    sockets[0]!.message(taskStarted(task.taskId));
+    sockets[0]!.message(
+      result(task.taskId, { sentence_id: 0, text: '', heartbeat: true, sentence_end: false }),
+    );
+    sockets[0]!.message(taskFinished(task.taskId, { duration: 4 }));
+    await Promise.resolve();
+    expect(usage).toHaveLength(1);
+    expect((usage[0] as { usage: { audioSeconds: number } }).usage.audioSeconds).toBe(4);
+  });
+});
