@@ -180,7 +180,7 @@ describe('meeting session', () => {
         'continuation-meeting-final',
         1,
         'continuation-meeting',
-        '请确认回滚演练的负责人和可用时段，可以吗？',
+        '上线日取决于回滚演练的负责人和可用时段是否确定。',
       ),
     );
     await session.waitForIdle();

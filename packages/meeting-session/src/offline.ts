@@ -94,6 +94,9 @@ export async function renderOfflineInputReport(
     for (const event of fixture.events) {
       const before = stateSummary(session.getRendererState());
       const result = await session.apply(event);
+      // Drain the injected deterministic model after each input so the next
+      // fixture event observes the same single-writer state as a replay step.
+      await session.waitForIdle();
       eventRows.push({
         eventId: event.eventId,
         eventType: event.type,
@@ -101,7 +104,7 @@ export async function renderOfflineInputReport(
         reason: result.trace.find((entry) => entry.reason !== undefined)?.reason ?? null,
         cardChange: result.cardChange,
         before,
-        after: stateSummary(result.rendererState),
+        after: stateSummary(session.getRendererState()),
         trace: result.trace,
       });
     }

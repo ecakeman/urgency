@@ -244,6 +244,12 @@ function hasRiskCondition(text: string): boolean {
   return /(?:若|如果|一旦).{0,40}(?:就|则|需要|必须|暂停|改|风险)/u.test(text);
 }
 
+function hasDecisionBlocker(text: string): boolean {
+  return /(?:取决于|前提(?:是)?|需要确认|(?:尚未|还没有|未能).{0,30}(?:确认|明确|核准|对齐)|(?:需要|是否).{0,30}(?:确认|明确|决定|完成|对齐|暂停|改方案))/u.test(
+    text,
+  );
+}
+
 function hasConflictCorrection(text: string): boolean {
   return /(?:仍是|改为|实际上|只是|并非|不再是|还没有|尚未|相反|而是)/u.test(text);
 }
@@ -339,6 +345,9 @@ function defaultOpportunityAnalyzer(input: OpportunityInput): OpportunityAnalysi
     return { kind: 'request', classification: 'direct-request', sourceIds: [current.sourceId] };
   }
   if (hasRiskCondition(current.textExcerpt)) {
+    return { kind: 'request', classification: 'risk-condition', sourceIds: [current.sourceId] };
+  }
+  if (hasDecisionBlocker(current.textExcerpt)) {
     return { kind: 'request', classification: 'risk-condition', sourceIds: [current.sourceId] };
   }
   return { kind: 'none' };
