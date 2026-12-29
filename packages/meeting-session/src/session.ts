@@ -115,6 +115,8 @@ type GenerationSuccess =
 
 type DraftOutcome = GenerationSuccess | GenerationFailure;
 
+class GenerationCancelled extends Error {}
+
 function hashId(value: string): string {
   return createHash('sha256').update(value).digest('hex').slice(0, 20);
 }
@@ -236,8 +238,37 @@ function normalized(text: string): string {
   return text.toLocaleLowerCase().replace(/[\p{P}\p{S}\s]/gu, '');
 }
 
+function isReportedQuestion(text: string): boolean {
+  return /(?:同事|有人|对方|她本人|他本人).{0,24}(?:问我|问了我|问我能否|问能否)|(?:我已经|我已|我刚刚).{0,24}(?:告诉|回答|回复)/u.test(
+    text,
+  );
+}
+
+function extractRequestObject(text: string): string | null {
+  if (isReportedQuestion(text)) return null;
+  const candidates = [
+    text.match(/请(?:你)?(.+?)(?:可以吗|好吗|对吗|吗|[？?。！!])?$/u)?.[1],
+    text.match(/你能(?:不能)?(.+?)(?:吗|[？?。！!])?$/u)?.[1],
+    text.match(/你这边(?:能)?(.+?)(?:吗|[？?。！!])?$/u)?.[1],
+    text.match(/(?:能否|能不能|可不可以)(.+?)(?:吗|[？?。！!])?$/u)?.[1],
+    text.match(/(?:请确认|请决定|需要你|由你确认)(.+?)(?:吗|[？?。！!])?$/u)?.[1],
+  ];
+  const candidate = candidates.find((value) => value !== undefined)?.trim();
+  if (candidate === undefined) return null;
+  const object = candidate
+    .replace(/^(?:一下|这件事|再确认一下|再确认|确认一下|确认|决定|把|将|先)/u, '')
+    .replace(/(?:可以吗|好吗|对吗|请问|呢|吗|[？?。！!，,])+$/u, '')
+    .trim();
+  if (object.length < 4 || /^(?:确认|决定|说明|回复|处理|看一下)$/u.test(object)) return null;
+  return object;
+}
+
 function containsDirectAsk(text: string): boolean {
-  return /(?:请你|你这边|能否|可以吗|请确认|请决定|需要你|由你确认|你能否|你能不能)/u.test(text);
+  if (isReportedQuestion(text)) return false;
+  return (
+    /(?:请你|你这边|能否|能不能|可不可以|请确认|请决定|需要你|由你确认|你能)/u.test(text) &&
+    extractRequestObject(text) !== null
+  );
 }
 
 function hasRiskCondition(text: string): boolean {
@@ -257,62 +288,132 @@ function hasConflictCorrection(text: string): boolean {
 function valuesMentioned(text: string): string[] {
   return (
     text.match(
-      /(?:\d{1,4}月\d{1,2}日|\d+(?:\.\d+)?%|\d+(?:\.\d+)?|[一二三四五六七八九十]{1,3}月[一二三四五六七八九十]{1,3}日|下周[一二三四五六日天]|周[一二三四五六日天])/gu,
+      /(?:\d{1,4}月\d{1,2}日|\d+(?:\.\d+)?%|\d+(?:\.\d+)?|[一二三四五六七八九十百千万亿]+(?:万|千|百)?元|[一二三四五六七八九十]{1,3}月[一二三四五六七八九十]{1,3}日|下周[一二三四五六日天]|周[一二三四五六日天])/gu,
     ) ?? []
   );
+}
+
+const GENERIC_TOPIC_TOKENS = new Set([
+  '请你',
+  '确认',
+  '明确',
+  '需要',
+  '已经',
+  '完成',
+  '当前',
+  '目前',
+  '安排',
+  '日期',
+  '条件',
+  '事项',
+  '是否',
+  '还是',
+  '只是',
+  '没有',
+  '尚未',
+  '可以',
+  '前提',
+  '会议',
+]);
+
+function topicTokens(text: string): Set<string> {
+  const stripped = text
+    .replace(
+      /(?:\d{1,4}月\d{1,2}日|\d+(?:\.\d+)?%|\d+(?:\.\d+)?|[一二三四五六七八九十百千万亿]+(?:万|千|百)?元|[一二三四五六日天]{1,3}月|下周[一二三四五六日天]|周[一二三四五六日天])/gu,
+      ' ',
+    )
+    .replace(/[，。；：、！？?,.!：;\s]/gu, ' ');
+  const tokens = new Set<string>();
+  for (const segment of stripped.match(/[\p{Script=Han}A-Za-z]{2,}/gu) ?? []) {
+    const chars = Array.from(segment);
+    if (chars.length <= 8 && !GENERIC_TOPIC_TOKENS.has(segment)) tokens.add(segment);
+    for (let index = 0; index + 1 < chars.length; index += 1) {
+      const pair = chars.slice(index, index + 2).join('');
+      if (!GENERIC_TOPIC_TOKENS.has(pair)) tokens.add(pair);
+    }
+  }
+  return tokens;
+}
+
+function hasSharedTopic(left: string, right: string): boolean {
+  const rightTokens = topicTokens(right);
+  let overlap = 0;
+  for (const token of topicTokens(left)) {
+    if (rightTokens.has(token)) {
+      overlap += 1;
+      if (overlap >= 1) return true;
+    }
+  }
+  return false;
 }
 
 function findConflictEvidence(evidence: readonly ContextEvidence[]): ContextEvidence[] {
   const meetings = evidence.filter((item) => item.sourceKind === 'meetingQuote');
   const latest = meetings.at(-1);
-  if (latest === undefined || !hasConflictCorrection(latest.textExcerpt)) return [];
+  if (latest === undefined) return [];
   const latestValues = new Set(valuesMentioned(latest.textExcerpt));
   for (let index = meetings.length - 2; index >= 0; index -= 1) {
     const prior = meetings[index]!;
     const priorValues = valuesMentioned(prior.textExcerpt);
-    if (priorValues.some((value) => !latestValues.has(value))) return [prior, latest];
-    const sharedTopic = prior.textExcerpt
-      .replace(
-        /(?:\d{1,4}月\d{1,2}日|\d+(?:\.\d+)?%|\d+(?:\.\d+)?|[一二三四五六七八九十]{1,3}月[一二三四五六七八九十]{1,3}日|周[一二三四五六日天])/gu,
-        ' ',
-      )
-      .split(/[，。；：\s]/u)
-      .filter((token) => token.length >= 2)
-      .some((token) => latest.textExcerpt.includes(token));
-    if (sharedTopic) return [prior, latest];
+    const valuesDiffer =
+      priorValues.length > 0 &&
+      latestValues.size > 0 &&
+      priorValues.some((value) => !latestValues.has(value));
+    if (
+      hasSharedTopic(prior.textExcerpt, latest.textExcerpt) &&
+      (valuesDiffer || hasConflictCorrection(latest.textExcerpt))
+    ) {
+      return [prior, latest];
+    }
   }
   return [];
 }
 
-const requiredTermGroups = [
-  { label: '负责人', patterns: [/负责人/u, /谁来/u, /决策人/u] },
+const requirementTerms = [
+  { label: '负责人', terms: ['负责人', '决策人', '责任人'] },
   {
     label: '时间或时段',
-    patterns: [
-      /时段/u,
-      /时间/u,
-      /截止/u,
-      /日期/u,
-      /窗口/u,
-      /周[一二三四五六日天]/u,
-      /下周/u,
-      /月/u,
+    terms: [
+      '可用时段',
+      '验收窗口',
+      '时间窗口',
+      '交付日期',
+      '培训时间',
+      '窗口',
+      '时段',
+      '时间',
+      '日期',
     ],
   },
-  {
-    label: '条件或门槛',
-    patterns: [/条件/u, /前提/u, /门槛/u, /阈值/u, /回退/u, /风险/u, /是否/u, /适用/u],
-  },
-  { label: '预算', patterns: [/预算/u, /金额/u, /费用/u] },
-  { label: '验收', patterns: [/验收/u, /测试/u, /通过/u] },
+  { label: '条件或门槛', terms: ['异常回退条件', '回退条件', '前提', '门槛', '阈值', '条件'] },
+  { label: '预算或费用', terms: ['预算上限', '租金', '预算', '费用', '金额'] },
+  { label: '地点', terms: ['地点', '会场', '地址'] },
+  { label: '验收', terms: ['通过标准', '验收标准', '验收结果', '测试'] },
 ];
 
+function requirementPhrases(card: MeetingCardContext): { label: string; phrase: string }[] {
+  const focus =
+    card.focus.split(/(?:取决于|前提(?:是)?|需要确认|请你|请确认|能否|你能)/u).at(-1) ?? card.focus;
+  return requirementTerms.flatMap(({ label, terms }) => {
+    const term = terms.find((candidate) => focus.includes(candidate));
+    if (term === undefined) return [];
+    const termIndex = focus.indexOf(term);
+    const preceding = focus.slice(Math.max(0, termIndex - 8), termIndex);
+    const precedingNoun = preceding.replace(/^.*(?:和|及|与)/u, '');
+    const phrase =
+      (term === '窗口' || term === '时段' || term === '时间' || term === '日期') &&
+      /[\p{Script=Han}]/u.test(precedingNoun)
+        ? `${precedingNoun.replace(/^[^\p{Script=Han}]*/u, '').slice(-4)}${term}`
+        : term;
+    return [{ label, phrase }];
+  });
+}
+
 function missingContinuationTerms(card: MeetingCardContext, userText: string): string[] {
-  const cardText = `${card.focus} ${card.naturalSupplement} ${card.speakableExpression}`;
-  return requiredTermGroups
-    .filter(({ patterns }) => patterns.some((pattern) => pattern.test(cardText)))
-    .filter(({ patterns }) => !patterns.some((pattern) => pattern.test(userText)))
-    .map(({ label }) => label);
+  const normalizedUserText = normalized(userText);
+  return requirementPhrases(card)
+    .filter(({ phrase }) => !normalizedUserText.includes(normalized(phrase)))
+    .map(({ phrase }) => phrase);
 }
 
 function defaultOpportunityAnalyzer(input: OpportunityInput): OpportunityAnalysis {
@@ -419,6 +520,35 @@ function issueList(
     if (!citesUserTurn)
       return { parsed: value, issues: ['continuation must cite the stable user turn'] };
   }
+  const evidenceVerbatim = normalized(context.evidence.map((item) => item.textExcerpt).join(' '));
+  const draftText =
+    value.kind === 'newFocus'
+      ? `${value.focus} ${value.naturalSupplement} ${value.speakableExpression}`
+      : `${value.naturalSupplement} ${value.speakableExpression}`;
+  const unsupportedNumbers = valuesMentioned(draftText).filter(
+    (valueMentioned) =>
+      !valuesMentioned(context.evidence.map((item) => item.textExcerpt).join(' ')).includes(
+        valueMentioned,
+      ),
+  );
+  if (unsupportedNumbers.length > 0) {
+    return {
+      parsed: value,
+      issues: ['draft introduces a number or date absent from its cited evidence'],
+    };
+  }
+  const unsupportedAssertion = draftText.match(
+    /[^。！？!?]{0,80}(?:确定为|已签字|已经签字|承诺|同意了|已经完成|完成交付|由[^。！？!?]{0,20}负责)[^。！？!?]{0,80}/u,
+  )?.[0];
+  if (
+    unsupportedAssertion !== undefined &&
+    !evidenceVerbatim.includes(normalized(unsupportedAssertion))
+  ) {
+    return {
+      parsed: value,
+      issues: ['draft makes an attribution, commitment, or concrete fact unsupported by evidence'],
+    };
+  }
   return { parsed: value, issues: [] };
 }
 
@@ -432,29 +562,38 @@ function syntheticNewFocus(
   if (latest === undefined) throw new Error('missing meeting evidence');
   const conflict = findConflictEvidence(evidence);
   const cleaned = latest.textExcerpt.replace(/^合成场景[：:]\s*/u, '').trim();
-  const focus = cleaned.length <= 1200 ? cleaned : `${cleaned.slice(0, 1197)}…`;
   if (conflict.length > 1) {
     const earlier = conflict[0]!.textExcerpt.replace(/^合成场景[：:]\s*/u, '').trim();
     return {
       kind: 'newFocus',
-      focus,
-      naturalSupplement: '前后说法对同一安排不一致，先确认哪一项是当前事实，再确定下一步。',
-      speakableExpression: `我听到两种说法：“${earlier}”和“${cleaned}”。请确认当前安排及两个日期各自的含义。`,
+      focus: `同一事项出现冲突：“${earlier}”与“${cleaned}”的说法不一致。`,
+      naturalSupplement:
+        '当前无法确认哪一种说法代表已对齐的安排；先保留两条来源，再澄清它们各自适用的日期和含义。',
+      speakableExpression: '我听到两种说法，先请确认哪一项是当前安排，以及两个日期分别代表什么。',
       sourceIds: conflict.map(({ sourceId }) => sourceId),
     };
   }
-  const afterConfirm = cleaned
-    .split(/(?:请确认|确认|能确认|需要确认)/u)
-    .at(-1)
-    ?.replace(/[？?。！!]+$/u, '')
-    .trim();
-  const requestedPart =
-    afterConfirm !== undefined && afterConfirm.length >= 2 ? afterConfirm : cleaned;
+  const requestedPart = extractRequestObject(cleaned);
+  const focusText =
+    requestedPart === null
+      ? `需要先澄清：${cleaned}`
+      : `需要对齐：${requestedPart.replace(/[？?。！!，,]+$/u, '').trim()}。`;
+  const focus = focusText.length <= 1200 ? focusText : `${focusText.slice(0, 1197)}…`;
+  if (requestedPart === null) {
+    return {
+      kind: 'newFocus',
+      focus,
+      naturalSupplement:
+        '这段内容给出了一个条件或风险，但没有足够信息把它写成确定结论；先澄清条件与下一步。',
+      speakableExpression: '我先把这个条件和对应的下一步确认清楚，再继续。',
+      sourceIds: [latest.sourceId],
+    };
+  }
   return {
     kind: 'newFocus',
     focus,
-    naturalSupplement: `这项请求需要明确“${requestedPart}”，再给出具体答复。`,
-    speakableExpression: `我想确认一下：你希望我先把“${requestedPart}”确认清楚，再回复下一步安排，对吗？`,
+    naturalSupplement: `原话提出了“${requestedPart}”这一项待确认事项；先核对相关负责人、时间或其他约束是否已经对齐，再决定如何回应。`,
+    speakableExpression: `我先把“${requestedPart}”的具体安排对齐，再回复下一步。`,
     sourceIds: [latest.sourceId],
   };
 }
@@ -564,6 +703,7 @@ class MeetingSessionImpl implements MeetingSession {
   private readonly resultListeners = new Set<
     (result: Readonly<MeetingSessionApplyResult>) => void
   >();
+  private readonly activeRequestIds = new Set<string>();
 
   constructor(options: MeetingSessionOptions) {
     this.actorId = options.actorId ?? 'local-user';
@@ -579,7 +719,17 @@ class MeetingSessionImpl implements MeetingSession {
     }
     this.clock = options.clock ?? ((request) => request.createdAt);
     this.opportunityAnalyzer = options.analyzeOpportunity ?? defaultOpportunityAnalyzer;
-    this.graph = buildDraftGraph(this.model, this.maxDraftAttempts);
+    this.graph = buildDraftGraph(
+      {
+        generate: (context, feedback) => {
+          if (!this.activeRequestIds.has(context.request.requestId)) {
+            throw new GenerationCancelled();
+          }
+          return this.model.generate(context, feedback);
+        },
+      },
+      this.maxDraftAttempts,
+    );
     this.processor = createReplayProcessor({
       bindFinalSource: (event) => this.bindFinalSource(event),
       decideOpportunity: (input) => this.decideOpportunity(input),
@@ -635,6 +785,38 @@ class MeetingSessionImpl implements MeetingSession {
     return result;
   }
 
+  private cancelActiveRequestsForEvent(event: LocalEvent): void {
+    if (event.type === 'generation.result') {
+      this.activeRequestIds.delete(event.result.request.requestId);
+      return;
+    }
+    if (
+      event.type === 'session.started' ||
+      event.type === 'session.paused' ||
+      event.type === 'session.emergencyStopped' ||
+      event.type === 'session.ended' ||
+      event.type === 'microphone.speechStarted' ||
+      event.type === 'error.reported'
+    ) {
+      this.activeRequestIds.clear();
+      this.generationContexts.clear();
+      return;
+    }
+    if (event.type === 'input.route.statusChanged') {
+      const route = event.route;
+      const healthy =
+        route.permissionStatus === 'granted' &&
+        route.deviceStatus === 'available' &&
+        route.connectionStatus === 'connected' &&
+        (route.captureStatus === 'capturing' || route.captureStatus === 'silent') &&
+        route.asrStatus === 'streaming';
+      if (!healthy) {
+        this.activeRequestIds.clear();
+        this.generationContexts.clear();
+      }
+    }
+  }
+
   private bindFinalSource(event: FinalEvent): Source {
     const source = sourceFromFinal(event, this.actorId);
     this.sources.set(source.sourceId, freeze(source));
@@ -650,7 +832,19 @@ class MeetingSessionImpl implements MeetingSession {
     projection: Readonly<RendererState>;
   }): { kind: 'none' } | { kind: 'request'; request: ModelRequest; requestEventId: string } {
     const currentCard = this.currentCard;
-    const evidence = evidenceWindow(this.records, this.maxContextEvents, this.maxContextCharacters);
+    const evidenceWindowRecords = evidenceWindow(
+      this.records,
+      this.maxContextEvents,
+      this.maxContextCharacters,
+    );
+    const currentTurnSourceIds = new Set(input.sources.map(({ sourceId }) => sourceId));
+    const evidence =
+      input.trigger === 'user-turn-ended'
+        ? evidenceWindowRecords.filter(
+            (item) =>
+              item.sourceKind !== 'userUtterance' || currentTurnSourceIds.has(item.sourceId),
+          )
+        : evidenceWindowRecords;
     const cardContext = toCardContext(currentCard);
     let analysis: OpportunityAnalysis;
     try {
@@ -669,7 +863,14 @@ class MeetingSessionImpl implements MeetingSession {
     const finalSourceIds = input.sources.map(({ sourceId }) => sourceId);
     const sourceIds =
       input.trigger === 'user-turn-ended' && currentCard !== null
-        ? [...new Set([...currentCard.sources.map((source) => source.sourceId), ...finalSourceIds])]
+        ? [
+            ...new Set([
+              ...currentCard.sources
+                .filter((source) => source.sourceKind === 'meetingQuote')
+                .map((source) => source.sourceId),
+              ...finalSourceIds,
+            ]),
+          ]
         : [...new Set(analysis.sourceIds)];
     if (sourceIds.length === 0 || sourceIds.some((sourceId) => !this.sources.has(sourceId))) {
       return { kind: 'none' };
@@ -711,17 +912,26 @@ class MeetingSessionImpl implements MeetingSession {
       classification: analysis.classification,
       sourceIds: [...request.data.sourceIds],
     };
+    const context = requestContext(
+      input.trigger,
+      request.data,
+      contextAnalysis,
+      this.records,
+      currentCard,
+      this.maxContextEvents,
+      this.maxContextCharacters,
+    );
     this.generationContexts.set(
       request.data.requestId,
-      requestContext(
-        input.trigger,
-        request.data,
-        contextAnalysis,
-        this.records,
-        currentCard,
-        this.maxContextEvents,
-        this.maxContextCharacters,
-      ),
+      input.trigger === 'user-turn-ended'
+        ? freeze({
+            ...context,
+            evidence: context.evidence.filter(
+              (item) =>
+                item.sourceKind !== 'userUtterance' || currentTurnSourceIds.has(item.sourceId),
+            ),
+          })
+        : context,
     );
     return {
       kind: 'request',
@@ -747,6 +957,7 @@ class MeetingSessionImpl implements MeetingSession {
       return result;
     }
     const event = parsed.data;
+    if (step.status === 'applied') this.cancelActiveRequestsForEvent(event);
     if (event.type === 'session.started' && step.status === 'applied') {
       this.records.splice(0, this.records.length);
       this.sources.clear();
@@ -767,6 +978,8 @@ class MeetingSessionImpl implements MeetingSession {
     });
     this.notify(result);
     if (!isInternal && step.request !== undefined) {
+      this.activeRequestIds.clear();
+      this.activeRequestIds.add(step.request.requestId);
       const context = this.generationContexts.get(step.request.requestId);
       if (context !== undefined) this.startGeneration(context);
     }
@@ -774,23 +987,29 @@ class MeetingSessionImpl implements MeetingSession {
   }
 
   private startGeneration(context: GenerationContext): void {
+    this.activeRequestIds.add(context.request.requestId);
     const task = this.generateOutcome(context)
-      .then((outcome) =>
-        this.enqueue(() => {
+      .then((outcome) => {
+        if (outcome === null) return undefined;
+        return this.enqueue(() => {
           const resultEvent = this.resultEvent(context.request, outcome);
           return this.applyInOrder(resultEvent, true);
-        }),
-      )
+        });
+      })
       .then(
         () => undefined,
         () => undefined,
       );
     this.pendingTasks.add(task);
-    void task.finally(() => this.pendingTasks.delete(task));
+    void task.finally(() => {
+      this.pendingTasks.delete(task);
+      this.activeRequestIds.delete(context.request.requestId);
+    });
   }
 
-  private async generateOutcome(context: GenerationContext): Promise<DraftOutcome> {
+  private async generateOutcome(context: GenerationContext): Promise<DraftOutcome | null> {
     try {
+      if (!this.activeRequestIds.has(context.request.requestId)) return null;
       const result = await this.graph.invoke({
         context,
         feedback: [],
@@ -798,6 +1017,7 @@ class MeetingSessionImpl implements MeetingSession {
         draft: null,
         issues: [],
       });
+      if (!this.activeRequestIds.has(context.request.requestId)) return null;
       const checked = issueList(result.draft, context);
       if (checked.parsed === null || checked.issues.length > 0) {
         return {
@@ -826,6 +1046,7 @@ class MeetingSessionImpl implements MeetingSession {
         },
       };
     } catch {
+      if (!this.activeRequestIds.has(context.request.requestId)) return null;
       return { kind: 'failed', message: 'model generation failed' };
     }
   }
