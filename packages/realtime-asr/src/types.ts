@@ -22,7 +22,6 @@ export interface AudioFrame {
 export interface AsrTokenUsage {
   readonly inputTokens: number;
   readonly outputTokens: number;
-  readonly totalTokens?: number;
 }
 
 export interface AsrDurationUsage {
@@ -41,6 +40,7 @@ export interface AsrUsageReport {
   readonly leaseId: string;
   readonly service: AsrService;
   readonly usage: AsrUsage;
+  readonly totalTokens?: number;
   readonly createdAt: string;
 }
 
@@ -49,7 +49,7 @@ export type AsrDiagnosticCode =
   | 'stale_generation'
   | 'session_paused'
   | 'task_not_ready'
-  | 'task_backpressure'
+  | 'asr_backpressure'
   | 'task_send_failed'
   | 'socket_disconnected'
   | 'socket_error'
@@ -137,7 +137,6 @@ export function createAuthorizedWebSocketFactory(
     constructor(options.endpoint, {
       headers: {
         Authorization: options.authorization,
-        'x-dashscope-region': options.region,
       },
     });
 }

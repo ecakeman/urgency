@@ -20,7 +20,10 @@ interface RouteState {
   overlapHandle: unknown;
   overlapEndsAt: number | undefined;
   rotationGeneration: number;
-  renewing: boolean;
+}
+
+interface SharedRenewal {
+  readonly leaseId: string;
 }
 
 function routeKey(): RouteState {
@@ -32,7 +35,6 @@ function routeKey(): RouteState {
     overlapHandle: undefined,
     overlapEndsAt: undefined,
     rotationGeneration: 0,
-    renewing: false,
   };
 }
 
@@ -57,6 +59,9 @@ export class RealtimeAsrSession {
   private readonly routes = new Map<InputRoute, RouteState>();
   private readonly draining = new Set<QwenStreamingTask>();
   private sessionMonotonicOriginNs: bigint | undefined;
+  private sharedCurrentLease: AsrLease | undefined;
+  private sharedNextLease: AsrLease | undefined;
+  private sharedRenewal: SharedRenewal | undefined;
   private paused = false;
   private stopped = false;
 
@@ -82,12 +87,19 @@ export class RealtimeAsrSession {
     this.assertLive();
     const state = this.state(route);
     if (state.current) return this.rotateRoute(route, lease);
+    if (state.next) return state.next;
     this.validateLease(route, lease);
+    if (this.taskCount() >= 4) {
+      this.diagnose({ code: 'route_limit', inputRoute: route, detail: 'maximum_four_tasks' });
+      throw new Error('maximum of four ASR tasks is active');
+    }
+    if (!this.sharedCurrentLease) this.sharedCurrentLease = lease;
+    const currentLease = this.sharedCurrentLease;
     const generation =
       startOptions?.taskRotationGeneration ?? Math.max(1, state.rotationGeneration + 1);
-    const task = this.createTask(route, lease, generation);
+    const task = this.createTask(route, currentLease, generation);
     state.current = task;
-    state.lease = lease;
+    state.lease = currentLease;
     state.rotationGeneration = generation;
     this.watchCurrent(route, task);
     void task.ready.catch(() => undefined);
@@ -102,15 +114,21 @@ export class RealtimeAsrSession {
     const state = this.state(route);
     if (!state.current) return this.startRoute(route, nextLease);
     this.validateLease(route, nextLease);
+    if (this.sharedNextLease && this.sharedNextLease.leaseId !== nextLease.leaseId) {
+      throw new Error('ASR routes must share one next lease');
+    }
     if (state.next) {
       state.next.stop('disconnect');
       state.next = undefined;
       state.nextLease = undefined;
+      this.clearUnusedSharedNextLease();
     }
     if (this.taskCount() >= 4) {
       this.diagnose({ code: 'route_limit', inputRoute: route, detail: 'maximum_four_tasks' });
       throw new Error('maximum of four ASR tasks is active');
     }
+    if (!this.sharedNextLease) this.sharedNextLease = nextLease;
+    nextLease = this.sharedNextLease;
     const generation = state.rotationGeneration + 1;
     const task = this.createTask(route, nextLease, generation);
     state.next = task;
@@ -126,6 +144,7 @@ export class RealtimeAsrSession {
         if (state.next !== task) return;
         state.next = undefined;
         state.nextLease = undefined;
+        this.clearUnusedSharedNextLease();
         this.diagnose({
           code: 'rotation_failed',
           inputRoute: route,
@@ -185,79 +204,111 @@ export class RealtimeAsrSession {
     for (const task of tasks) task.sendFrame(frame, this.sessionMonotonicOriginNs);
   }
 
-  /** Run expiry checks from an injected clock or a session loop. */
+  /** Run one shared current/next ASR lease expiry check from an injected clock. */
   tick(): void {
     if (this.stopped || this.paused) return;
+    if (this.sharedNextLease) {
+      this.startSharedNextRoutes();
+      return;
+    }
+    if (this.sharedRenewal) return;
     const provider = this.options.leaseProvider;
-    if (!provider) return;
-    for (const route of ['microphone', 'systemAudio'] as const) {
-      const state = this.state(route);
-      if (!state.current || state.next || !state.lease || state.renewing) continue;
-      const expiry = leaseExpiry(state.lease);
-      if (expiry === undefined) {
-        this.diagnose({ code: 'lease_invalid', inputRoute: route, detail: 'invalid_expiration' });
-        continue;
-      }
-      const renewBefore = this.options.renewBeforeMs ?? 300_000;
-      if (this.clock.now() < expiry - renewBefore) continue;
-      state.renewing = true;
-      const sourceTask = state.current;
-      const sourceRotationGeneration = state.rotationGeneration;
+    const currentLease = this.sharedCurrentLease;
+    if (!provider || !currentLease) return;
+    const expiry = leaseExpiry(currentLease);
+    if (expiry === undefined) {
       this.diagnose({
-        code: 'lease_expiring',
-        inputRoute: route,
-        taskId: sourceTask.taskId,
-        taskRotationGeneration: sourceTask.taskRotationGeneration,
-        detail: 'requesting_next_lease',
+        code: 'lease_invalid',
+        inputRoute: 'microphone',
+        detail: 'invalid_expiration',
       });
-      let acquisition: Promise<AsrLease>;
-      try {
-        acquisition = provider.acquire({
-          inputRoute: route,
-          sessionId: this.options.sessionId,
-          sessionGeneration: this.options.sessionGeneration,
-          previousLeaseId: state.lease.leaseId,
+      return;
+    }
+    const renewBefore = this.options.renewBeforeMs ?? 300_000;
+    if (this.clock.now() < expiry - renewBefore) return;
+    const activeRoute = (['microphone', 'systemAudio'] as const).find((route) => {
+      const state = this.routes.get(route);
+      return state?.current !== undefined && state.lease?.leaseId === currentLease.leaseId;
+    });
+    if (!activeRoute) {
+      this.sharedCurrentLease = undefined;
+      return;
+    }
+    const renewal: SharedRenewal = { leaseId: currentLease.leaseId };
+    this.sharedRenewal = renewal;
+    const sourceTask = this.routes.get(activeRoute)?.current;
+    this.diagnose({
+      code: 'lease_expiring',
+      inputRoute: activeRoute,
+      ...(sourceTask
+        ? {
+            taskId: sourceTask.taskId,
+            taskRotationGeneration: sourceTask.taskRotationGeneration,
+          }
+        : {}),
+      detail: 'requesting_next_lease',
+    });
+    let acquisition: Promise<AsrLease>;
+    try {
+      acquisition = provider.acquire({
+        inputRoute: activeRoute,
+        sessionId: this.options.sessionId,
+        sessionGeneration: this.options.sessionGeneration,
+        previousLeaseId: currentLease.leaseId,
+      });
+    } catch {
+      if (this.sharedRenewal !== renewal) return;
+      this.sharedRenewal = undefined;
+      this.diagnose({
+        code: 'rotation_failed',
+        inputRoute: activeRoute,
+        detail: 'lease_acquire_failed',
+      });
+      return;
+    }
+    void Promise.resolve(acquisition).then(
+      (lease) => {
+        if (this.sharedRenewal !== renewal) return;
+        this.sharedRenewal = undefined;
+        if (this.stopped || this.paused || this.sharedCurrentLease?.leaseId !== renewal.leaseId)
+          return;
+        const route = (['microphone', 'systemAudio'] as const).find((candidate) => {
+          const routeState = this.routes.get(candidate);
+          return routeState?.current !== undefined && routeState.lease?.leaseId === renewal.leaseId;
         });
-      } catch {
-        state.renewing = false;
+        if (!route) {
+          this.sharedCurrentLease = undefined;
+          this.clearUnusedSharedNextLease();
+          return;
+        }
+        try {
+          this.validateLease(route, lease);
+          this.sharedNextLease = lease;
+          this.startSharedNextRoutes();
+        } catch {
+          this.sharedNextLease = undefined;
+          this.diagnose({
+            code: 'rotation_failed',
+            inputRoute: route,
+            detail: 'replacement_start_failed',
+          });
+        }
+      },
+      () => {
+        if (this.sharedRenewal !== renewal) return;
+        this.sharedRenewal = undefined;
+        const route = (['microphone', 'systemAudio'] as const).find((candidate) => {
+          const routeState = this.routes.get(candidate);
+          return routeState?.current !== undefined && routeState.lease?.leaseId === renewal.leaseId;
+        });
+        if (!route) return;
         this.diagnose({
           code: 'rotation_failed',
           inputRoute: route,
           detail: 'lease_acquire_failed',
         });
-        continue;
-      }
-      void acquisition.then(
-        (lease) => {
-          state.renewing = false;
-          if (
-            !this.stopped &&
-            !this.paused &&
-            this.routes.get(route) === state &&
-            state.current === sourceTask &&
-            state.rotationGeneration === sourceRotationGeneration
-          ) {
-            try {
-              this.rotateRoute(route, lease);
-            } catch {
-              this.diagnose({
-                code: 'rotation_failed',
-                inputRoute: route,
-                detail: 'replacement_start_failed',
-              });
-            }
-          }
-        },
-        () => {
-          state.renewing = false;
-          this.diagnose({
-            code: 'rotation_failed',
-            inputRoute: route,
-            detail: 'lease_acquire_failed',
-          });
-        },
-      );
-    }
+      },
+    );
   }
 
   pause(): void {
@@ -282,15 +333,29 @@ export class RealtimeAsrSession {
     const state = this.state(route);
     state.current?.stop('disconnect');
     state.next?.stop('disconnect');
-    for (const task of this.draining) {
-      if (task.inputRoute === route) task.stop('disconnect');
+    for (const task of [...this.draining]) {
+      if (task.inputRoute === route) {
+        task.stop('disconnect');
+        this.draining.delete(task);
+      }
     }
     this.clearOverlap(state);
     state.current = undefined;
     state.next = undefined;
     state.lease = undefined;
     state.nextLease = undefined;
-    state.renewing = false;
+    if (
+      this.sharedRenewal &&
+      ![...this.routes.values()].some(
+        (routeState) =>
+          routeState.current !== undefined &&
+          routeState.lease?.leaseId === this.sharedRenewal?.leaseId,
+      )
+    ) {
+      this.sharedRenewal = undefined;
+    }
+    this.reconcileSharedLeases();
+    this.clearUnusedSharedNextLease();
   }
 
   stop(): void {
@@ -350,6 +415,7 @@ export class RealtimeAsrSession {
         () => this.draining.delete(old),
       );
     }
+    this.reconcileSharedLeases();
   }
 
   private watchCurrent(route: InputRoute, task: QwenStreamingTask): void {
@@ -365,12 +431,20 @@ export class RealtimeAsrSession {
     if (state.current === task) {
       state.current = undefined;
       state.lease = undefined;
-      if (state.next) this.promote(state, state.next);
+      if (state.next?.isReady()) this.promote(state, state.next);
     }
     if (state.next === task) {
       this.clearOverlap(state);
       state.next = undefined;
       state.nextLease = undefined;
+      if (
+        this.sharedNextLease &&
+        ![...this.routes.values()].some(
+          (routeState) => routeState.nextLease?.leaseId === this.sharedNextLease?.leaseId,
+        )
+      ) {
+        this.sharedNextLease = undefined;
+      }
       if (state.current) {
         this.diagnose({
           code: 'rotation_failed',
@@ -381,6 +455,7 @@ export class RealtimeAsrSession {
         });
       }
     }
+    this.reconcileSharedLeases();
   }
 
   private createTask(
@@ -412,9 +487,75 @@ export class RealtimeAsrSession {
       state.next = undefined;
       state.lease = undefined;
       state.nextLease = undefined;
-      state.renewing = false;
     }
     this.draining.clear();
+    this.sharedCurrentLease = undefined;
+    this.sharedNextLease = undefined;
+    this.sharedRenewal = undefined;
+  }
+
+  private clearUnusedSharedNextLease(): void {
+    if (!this.sharedNextLease) return;
+    const nextLeaseId = this.sharedNextLease.leaseId;
+    const hasPreparedTask = [...this.routes.values()].some(
+      (state) => state.nextLease?.leaseId === nextLeaseId,
+    );
+    const hasRouteAwaitingNext =
+      this.sharedCurrentLease !== undefined &&
+      [...this.routes.values()].some(
+        (state) =>
+          state.current !== undefined &&
+          state.lease?.leaseId === this.sharedCurrentLease?.leaseId &&
+          state.next === undefined,
+      );
+    if (!hasPreparedTask && !hasRouteAwaitingNext) this.sharedNextLease = undefined;
+    this.reconcileSharedLeases();
+  }
+
+  private reconcileSharedLeases(): void {
+    const currentLease = this.sharedCurrentLease;
+    if (!currentLease) return;
+    const oldLeaseIsActive = [...this.routes.values()].some(
+      (state) => state.current !== undefined && state.lease?.leaseId === currentLease.leaseId,
+    );
+    if (oldLeaseIsActive) return;
+    const nextLease = this.sharedNextLease;
+    if (nextLease) {
+      const nextLeaseIsActive = [...this.routes.values()].some(
+        (state) =>
+          (state.current !== undefined && state.lease?.leaseId === nextLease.leaseId) ||
+          (state.next !== undefined && state.nextLease?.leaseId === nextLease.leaseId),
+      );
+      if (nextLeaseIsActive) {
+        this.sharedCurrentLease = nextLease;
+        this.sharedNextLease = undefined;
+        return;
+      }
+      this.sharedNextLease = undefined;
+    }
+    this.sharedCurrentLease = undefined;
+  }
+
+  private startSharedNextRoutes(): void {
+    const currentLease = this.sharedCurrentLease;
+    const nextLease = this.sharedNextLease;
+    if (!currentLease || !nextLease) return;
+    for (const route of ['microphone', 'systemAudio'] as const) {
+      const state = this.routes.get(route);
+      if (
+        !state?.current ||
+        state.lease?.leaseId !== currentLease.leaseId ||
+        state.next !== undefined
+      ) {
+        continue;
+      }
+      try {
+        this.rotateRoute(route, nextLease);
+      } catch {
+        // rotateRoute reports capacity and protocol failures without exposing credentials.
+      }
+    }
+    this.clearUnusedSharedNextLease();
   }
 
   private clearOverlap(state: RouteState): void {

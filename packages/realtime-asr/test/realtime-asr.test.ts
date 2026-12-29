@@ -127,7 +127,7 @@ const result = (taskId: string, sentence: Record<string, unknown>) =>
     payload: { output: { sentence } },
   });
 
-function setup(clock = new ManualClock()) {
+function setup(clock = new ManualClock(), overlapMs = 30_000) {
   const sockets: FakeSocket[] = [];
   const events: unknown[] = [];
   const diagnostics: unknown[] = [];
@@ -151,7 +151,7 @@ function setup(clock = new ManualClock()) {
     onUsage: (report) => {
       usage.push(report);
     },
-    overlapMs: 30_000,
+    overlapMs,
   });
   return { clock, sockets, events, diagnostics, usage, session };
 }
@@ -254,6 +254,33 @@ describe('realtime ASR adapter', () => {
     await Promise.resolve();
     expect(usage).toHaveLength(2);
     expect(new Set((usage as Array<{ taskId: string }>).map((entry) => entry.taskId)).size).toBe(2);
+    expect((usage[0] as { usage: object; totalTokens: number }).usage).toEqual({
+      inputTokens: 10,
+      outputTokens: 2,
+    });
+    expect((usage[0] as { totalTokens: number }).totalTokens).toBe(12);
+    const report = usage[0] as {
+      operationId: string;
+      leaseId: string;
+      usage: Record<string, number>;
+      createdAt: string;
+    };
+    const outboxInput = {
+      operationId: report.operationId,
+      leaseId: report.leaseId,
+      usage: report.usage,
+      createdAt: report.createdAt,
+    };
+    expect(Object.keys(outboxInput).sort()).toEqual([
+      'createdAt',
+      'leaseId',
+      'operationId',
+      'usage',
+    ]);
+    expect(Object.keys(outboxInput.usage).sort()).toEqual(['inputTokens', 'outputTokens']);
+    expect(Number.isSafeInteger(outboxInput.usage.inputTokens)).toBe(true);
+    expect(Number.isSafeInteger(outboxInput.usage.outputTokens)).toBe(true);
+    expect(Number.isFinite(Date.parse(outboxInput.createdAt))).toBe(true);
   });
 
   it('accepts standard MessageEvent data and rejects early results before task-started', () => {
@@ -294,7 +321,22 @@ describe('realtime ASR adapter', () => {
     session.sendFrame(frame('systemAudio'));
     expect(sockets[1]!.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(0);
     expect(diagnostics).toContainEqual(
-      expect.objectContaining({ code: 'task_backpressure', inputRoute: 'systemAudio' }),
+      expect.objectContaining({ code: 'asr_backpressure', inputRoute: 'systemAudio' }),
+    );
+  });
+
+  it('rejects a frame when bufferedAmount plus the new frame exceeds two frame sizes', () => {
+    const { sockets, diagnostics, session } = setup();
+    const task = session.startRoute('microphone', lease());
+    sockets[0]!.open();
+    sockets[0]!.message(taskStarted(task.taskId));
+    sockets[0]!.bufferedAmount = 3_201;
+
+    session.sendFrame(frame('microphone'));
+
+    expect(sockets[0]!.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(0);
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: 'asr_backpressure', inputRoute: 'microphone' }),
     );
   });
 
@@ -415,7 +457,7 @@ describe('realtime ASR adapter', () => {
     });
     expect(seen).toEqual({
       endpoint: 'wss://example.invalid/asr',
-      headers: { Authorization: 'Bearer secret', 'x-dashscope-region': 'cn-beijing' },
+      headers: { Authorization: 'Bearer secret' },
     });
   });
 
@@ -434,7 +476,7 @@ describe('realtime ASR adapter', () => {
     session.sendFrame(frame('systemAudio'));
     expect(sockets[1]!.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(1);
     expect(diagnostics).toContainEqual(
-      expect.objectContaining({ code: 'task_backpressure', inputRoute: 'microphone' }),
+      expect.objectContaining({ code: 'asr_backpressure', inputRoute: 'microphone' }),
     );
   });
 
@@ -541,6 +583,292 @@ describe('realtime ASR adapter', () => {
     expect(withProvider.activeTaskCount('microphone')).toBe(2);
   });
 
+  it('uses one current and one next lease across both routes and never exceeds four tasks', async () => {
+    const clock = new ManualClock();
+    const sockets: FakeSocket[] = [];
+    const openedLeaseIds: string[] = [];
+    let acquisitions = 0;
+    let sequence = 0;
+    const session = new RealtimeAsrSession({
+      sessionId: 'session-1',
+      sessionGeneration: 7,
+      sessionStartedAtMs: 1_000,
+      endpoint: 'wss://example.invalid/asr',
+      region: 'cn-beijing',
+      clock,
+      renewBeforeMs: 5_000,
+      idFactory: () => 'shared-' + String(++sequence),
+      webSocketFactory: (options) => {
+        openedLeaseIds.push(options.leaseId);
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      leaseProvider: {
+        acquire: async () => {
+          acquisitions += 1;
+          return lease('asr31', 'shared-next');
+        },
+      },
+    });
+    const current = { ...lease('asr31', 'shared-current'), expiresAt: '1970-01-01T00:00:40.000Z' };
+    const mic = session.startRoute('microphone', current);
+    const system = session.startRoute('systemAudio', lease('asr31', 'ignored-route-lease'));
+    expect(openedLeaseIds).toEqual(['lease-shared-current', 'lease-shared-current']);
+    sockets[0]!.open();
+    sockets[1]!.open();
+    sockets[0]!.message(taskStarted(mic.taskId));
+    sockets[1]!.message(taskStarted(system.taskId));
+
+    clock.advance(36_000);
+    session.tick();
+    session.tick();
+    await Promise.resolve();
+    expect(acquisitions).toBe(1);
+    expect(sockets).toHaveLength(4);
+    expect(openedLeaseIds.slice(2)).toEqual(['lease-shared-next', 'lease-shared-next']);
+    expect(session.activeTaskCount()).toBe(4);
+    sockets[2]!.open();
+    sockets[3]!.open();
+    sockets[2]!.message(taskStarted('shared-5'));
+    sockets[3]!.message(taskStarted('shared-7'));
+    await Promise.resolve();
+    expect(session.activeTaskCount()).toBe(4);
+    clock.advance(30_000);
+    expect(session.activeTaskCount()).toBe(4);
+    expect(() => session.rotateRoute('microphone', lease('asr31', 'third'))).toThrow();
+    sockets[0]!.message(taskFinished(mic.taskId, { input_tokens: 1, output_tokens: 1 }));
+    sockets[1]!.message(taskFinished(system.taskId, { input_tokens: 1, output_tokens: 1 }));
+    await Promise.resolve();
+    expect(session.activeTaskCount()).toBe(2);
+  });
+
+  it('keeps the shared renewal alive when one of two routes disconnects', async () => {
+    const clock = new ManualClock();
+    const sockets: FakeSocket[] = [];
+    const openedLeaseIds: string[] = [];
+    const openedTaskIds: string[] = [];
+    let resolveLease!: (next: AsrLease) => void;
+    let acquisitions = 0;
+    let sequence = 0;
+    const session = new RealtimeAsrSession({
+      sessionId: 'session-1',
+      sessionGeneration: 7,
+      sessionStartedAtMs: 1_000,
+      endpoint: 'wss://example.invalid/asr',
+      region: 'cn-beijing',
+      clock,
+      renewBeforeMs: 5_000,
+      idFactory: () => 'shared-disconnect-' + String(++sequence),
+      webSocketFactory: (options) => {
+        openedLeaseIds.push(options.leaseId);
+        openedTaskIds.push(options.taskId);
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      leaseProvider: {
+        acquire: () => {
+          acquisitions += 1;
+          return new Promise<AsrLease>((resolve) => {
+            resolveLease = resolve;
+          });
+        },
+      },
+    });
+    const current = {
+      ...lease('asr31', 'shared-disconnect-current'),
+      expiresAt: '1970-01-01T00:00:40.000Z',
+    };
+    const mic = session.startRoute('microphone', current);
+    const system = session.startRoute('systemAudio', lease('asr31', 'ignored-second-route'));
+    sockets[0]!.open();
+    sockets[1]!.open();
+    sockets[0]!.message(taskStarted(mic.taskId));
+    sockets[1]!.message(taskStarted(system.taskId));
+
+    clock.advance(36_000);
+    session.tick();
+    session.disconnect('microphone');
+    session.tick();
+    expect(acquisitions).toBe(1);
+
+    resolveLease(lease('asr31', 'shared-disconnect-next'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sockets).toHaveLength(3);
+    expect(openedLeaseIds[2]).toBe('lease-shared-disconnect-next');
+    expect(session.activeTaskCount('microphone')).toBe(0);
+    expect(session.activeTaskCount('systemAudio')).toBe(2);
+    const nextTaskId = openedTaskIds[2]!;
+    sockets[2]!.open();
+    sockets[2]!.message(taskStarted(nextTaskId));
+    await Promise.resolve();
+    expect(session.activeTaskCount('systemAudio')).toBe(2);
+  });
+
+  it('does not exceed four tasks when startRoute opens an unused route during draining', async () => {
+    const { sockets, diagnostics, session } = setup(new ManualClock(), 0);
+    let current = session.startRoute('microphone', lease('asr31', 'cap-0'));
+    sockets[0]!.open();
+    sockets[0]!.message(taskStarted(current.taskId));
+
+    for (let index = 1; index <= 3; index += 1) {
+      current = session.rotateRoute('microphone', lease('asr31', 'cap-' + String(index)));
+      sockets[index]!.open();
+      sockets[index]!.message(taskStarted(current.taskId));
+      await Promise.resolve();
+    }
+
+    expect(session.activeTaskCount()).toBe(4);
+    expect(() => session.startRoute('systemAudio', lease('asr31', 'cap-system'))).toThrow(
+      'maximum of four ASR tasks is active',
+    );
+    expect(session.activeTaskCount()).toBe(4);
+    expect(sockets).toHaveLength(4);
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: 'route_limit', inputRoute: 'systemAudio' }),
+    );
+  });
+
+  it('accepts a ws Buffer message without exposing provider payload in diagnostics', () => {
+    const { sockets, diagnostics, session } = setup();
+    const task = session.startRoute('microphone', lease());
+    sockets[0]!.open();
+    const nodeBuffer = (globalThis as unknown as { Buffer: { from(value: string): Uint8Array } })
+      .Buffer;
+    sockets[0]!.message(nodeBuffer.from(taskStarted(task.taskId)));
+    session.sendFrame(frame('microphone'));
+    expect(sockets[0]!.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(1);
+    sockets[0]!.message(
+      nodeBuffer.from(
+        JSON.stringify({
+          header: {
+            task_id: task.taskId,
+            event: 'task-failed',
+            error_code: 'PRIVATE_PROVIDER_TEXT',
+            error_message: 'secret text',
+          },
+          payload: {},
+        }),
+      ),
+    );
+    expect(JSON.stringify(diagnostics)).not.toContain('secret text');
+    expect(JSON.stringify(diagnostics)).not.toContain('PRIVATE_PROVIDER_TEXT');
+  });
+
+  it('times out a terminal drain after finish-task and does not estimate missing usage', async () => {
+    const { clock, sockets, diagnostics, usage, session } = setup();
+    const task = session.startRoute('microphone', lease());
+    sockets[0]!.open();
+    sockets[0]!.message(taskStarted(task.taskId));
+    const finishing = task.finish().catch(() => undefined);
+    clock.advance(15_001);
+    await finishing;
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: 'provider_protocol', detail: 'task_finish_timeout' }),
+    );
+    expect(usage).toHaveLength(0);
+  });
+
+  it('rejects task-finished before task-started instead of leaving ready pending', async () => {
+    const { sockets, diagnostics, session } = setup();
+    const task = session.startRoute('microphone', lease());
+    const readyOutcome = task.ready.then(
+      () => 'ready',
+      () => 'rejected',
+    );
+    sockets[0]!.open();
+    sockets[0]!.message(taskFinished(task.taskId, { input_tokens: 1, output_tokens: 1 }));
+
+    await expect(readyOutcome).resolves.toBe('rejected');
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({
+        code: 'provider_protocol',
+        detail: 'task_finished_before_task_started',
+      }),
+    );
+    expect(session.activeTaskCount('microphone')).toBe(0);
+  });
+
+  it('catches asynchronous finish-task send rejection and clears the finish timeout', async () => {
+    const clock = new ManualClock();
+    const sockets: FakeSocket[] = [];
+    const diagnostics: unknown[] = [];
+    let sequence = 0;
+    const session = new RealtimeAsrSession({
+      sessionId: 'session-1',
+      sessionGeneration: 7,
+      endpoint: 'wss://example.invalid/asr',
+      region: 'cn-beijing',
+      clock,
+      idFactory: () => 'finish-send-' + String(++sequence),
+      webSocketFactory: () => {
+        const socket = new FakeSocket();
+        socket.send = (data) => {
+          socket.sent.push(data);
+          if (typeof data === 'string' && JSON.parse(data).header.action === 'finish-task') {
+            return Promise.reject(new Error('private finish send error'));
+          }
+        };
+        sockets.push(socket);
+        return socket;
+      },
+      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+    });
+    const task = session.startRoute('microphone', lease());
+    sockets[0]!.open();
+    sockets[0]!.message(taskStarted(task.taskId));
+
+    const finishing = task.finish();
+    await expect(finishing).rejects.toThrow('websocket_control_send_failed');
+    clock.advance(15_001);
+
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({
+        code: 'task_send_failed',
+        detail: 'websocket_control_send_failed',
+      }),
+    );
+    expect(JSON.stringify(diagnostics)).not.toContain('private finish send error');
+  });
+
+  it('catches asynchronous control-send rejection without an unhandled promise', async () => {
+    const sockets: FakeSocket[] = [];
+    const diagnostics: unknown[] = [];
+    let sequence = 0;
+    const session = new RealtimeAsrSession({
+      sessionId: 'session-1',
+      sessionGeneration: 7,
+      endpoint: 'wss://example.invalid/asr',
+      region: 'cn-beijing',
+      idFactory: () => 'send-' + String(++sequence),
+      webSocketFactory: () => {
+        const socket = new FakeSocket();
+        socket.send = (data) => {
+          socket.sent.push(data);
+          if (typeof data === 'string') return Promise.reject(new Error('private send error'));
+        };
+        sockets.push(socket);
+        return socket;
+      },
+      onDiagnostic: (diagnostic) => {
+        diagnostics.push(diagnostic);
+      },
+    });
+    session.startRoute('microphone', lease());
+    sockets[0]!.open();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({
+        code: 'task_send_failed',
+        detail: 'websocket_control_send_failed',
+      }),
+    );
+    expect(JSON.stringify(diagnostics)).not.toContain('private send error');
+  });
+
   it('uses only final duration for an asr30 task and ignores heartbeat results', async () => {
     const { sockets, usage, session } = setup();
     const task = session.startRoute('microphone', lease('asr30', 'duration'));
@@ -553,5 +881,29 @@ describe('realtime ASR adapter', () => {
     await Promise.resolve();
     expect(usage).toHaveLength(1);
     expect((usage[0] as { usage: { audioSeconds: number } }).usage.audioSeconds).toBe(4);
+    expect(Object.keys((usage[0] as { usage: object }).usage).sort()).toEqual(['audioSeconds']);
+  });
+
+  it('does not report fractional or unsafe final token counts to the usage outbox', async () => {
+    const { sockets, diagnostics, usage, session } = setup();
+    const task = session.startRoute('microphone', lease('asr31', 'invalid-final-usage'));
+    sockets[0]!.open();
+    sockets[0]!.message(taskStarted(task.taskId));
+    sockets[0]!.message(
+      taskFinished(task.taskId, {
+        input_tokens: 1.5,
+        output_tokens: Number.MAX_SAFE_INTEGER + 1,
+        total_tokens: 3,
+      }),
+    );
+    await Promise.resolve();
+
+    expect(usage).toHaveLength(0);
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({
+        code: 'provider_protocol',
+        detail: 'task_finished_usage_missing',
+      }),
+    );
   });
 });

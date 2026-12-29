@@ -204,7 +204,7 @@ export class QwenStreamingTask implements AsrTaskHandle {
       this.socket = this.options.webSocketFactory({
         endpoint: this.options.endpoint,
         region: this.options.region,
-        model: this.options.model ?? 'qwen-audio-3.1-asr-flash-streaming',
+        model: this.modelForLease(),
         taskId: this.taskId,
         authorization: 'Bearer ' + this.lease.credential,
         leaseId: this.lease.leaseId,
@@ -249,8 +249,9 @@ export class QwenStreamingTask implements AsrTaskHandle {
         }
       }
     }
-    if (this.pendingSends >= 2 || (this.socket?.bufferedAmount ?? 0) >= FRAME_BYTES * 2) {
-      this.fail('task_backpressure', 'two_frame_send_bound_exceeded');
+    const queuedBytes = Math.max(this.socket?.bufferedAmount ?? 0, this.pendingSends * FRAME_BYTES);
+    if (queuedBytes + FRAME_BYTES > FRAME_BYTES * 2) {
+      this.fail('asr_backpressure', 'two_frame_send_bound_exceeded');
       return false;
     }
     const payload = new Uint8Array(frame.pcm);
@@ -306,6 +307,10 @@ export class QwenStreamingTask implements AsrTaskHandle {
     await this.finished;
   }
 
+  isReady(): boolean {
+    return this.started && !this.completed && !this.stopped;
+  }
+
   isTerminal(): boolean {
     return this.completed || this.stopped;
   }
@@ -336,7 +341,7 @@ export class QwenStreamingTask implements AsrTaskHandle {
           task_group: 'audio',
           task: 'asr',
           function: 'recognition',
-          model: this.options.model ?? 'qwen-audio-3.1-asr-flash-streaming',
+          model: this.modelForLease(),
           parameters: {
             format: 'pcm',
             sample_rate: 16_000,
@@ -380,6 +385,10 @@ export class QwenStreamingTask implements AsrTaskHandle {
       return;
     }
     if (eventName === 'task-finished') {
+      if (!this.started) {
+        this.fail('provider_protocol', 'task_finished_before_task_started');
+        return;
+      }
       this.handleFinished(message);
       return;
     }
@@ -423,8 +432,8 @@ export class QwenStreamingTask implements AsrTaskHandle {
       if (
         startMs === undefined ||
         endMs === undefined ||
-        !Number.isInteger(startMs) ||
-        !Number.isInteger(endMs) ||
+        !Number.isSafeInteger(startMs) ||
+        !Number.isSafeInteger(endMs) ||
         startMs < 0 ||
         endMs < startMs
       ) {
@@ -474,15 +483,13 @@ export class QwenStreamingTask implements AsrTaskHandle {
       this.lease.service === 'asr31' &&
       inputTokens !== undefined &&
       outputTokens !== undefined &&
+      Number.isSafeInteger(inputTokens) &&
+      Number.isSafeInteger(outputTokens) &&
       inputTokens >= 0 &&
       outputTokens >= 0 &&
-      (totalTokens === undefined || totalTokens >= 0)
+      (totalTokens === undefined || (Number.isSafeInteger(totalTokens) && totalTokens >= 0))
     ) {
-      const value: AsrTokenUsage = {
-        inputTokens,
-        outputTokens,
-        ...(totalTokens === undefined ? {} : { totalTokens }),
-      };
+      const value: AsrTokenUsage = { inputTokens, outputTokens };
       normalized = value;
     }
     if (!normalized || this.usageReported) return undefined;
@@ -497,6 +504,7 @@ export class QwenStreamingTask implements AsrTaskHandle {
       leaseId: this.lease.leaseId,
       service: this.lease.service,
       usage: normalized,
+      ...(totalTokens === undefined ? {} : { totalTokens }),
       createdAt: timestamp(this.clock.now()),
     };
     try {
@@ -508,9 +516,21 @@ export class QwenStreamingTask implements AsrTaskHandle {
     return report;
   }
 
+  private modelForLease(): string {
+    if (this.options.model) return this.options.model;
+    return this.lease.service === 'asr30'
+      ? 'qwen-audio-3.0-asr-flash-streaming'
+      : 'qwen-audio-3.1-asr-flash-streaming';
+  }
+
   private sendJson(value: unknown): void {
     if (!this.socket) throw new Error('websocket_not_connected');
-    this.socket.send(JSON.stringify(value));
+    const result = this.socket.send(JSON.stringify(value));
+    if (isThenable(result)) {
+      void Promise.resolve(result).catch(() => {
+        this.fail('task_send_failed', 'websocket_control_send_failed');
+      });
+    }
   }
 
   private emit(event: LocalEvent): void {
