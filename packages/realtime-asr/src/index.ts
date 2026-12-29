@@ -2,6 +2,7 @@ export { QwenStreamingTask } from './task.js';
 export { RealtimeAsrSession } from './session.js';
 export type { TaskContext } from './task.js';
 export {
+  createAuthorizedWebSocketFactory,
   systemClock,
   type AsrClock,
   type AsrDiagnostic,
@@ -15,6 +16,7 @@ export {
   type AsrUsage,
   type AsrUsageReport,
   type AsrWebSocket,
+  type AuthorizedWebSocketConstructor,
   type AudioFrame,
   type LeaseProvider,
   type RealtimeAsrOptions,

@@ -55,6 +55,8 @@ export class RealtimeAsrSession {
   private readonly options: RealtimeAsrOptions;
   private readonly clock: AsrClock;
   private readonly routes = new Map<InputRoute, RouteState>();
+  private readonly draining = new Set<QwenStreamingTask>();
+  private sessionMonotonicOriginNs: bigint | undefined;
   private paused = false;
   private stopped = false;
 
@@ -114,10 +116,11 @@ export class RealtimeAsrSession {
     state.next = task;
     state.nextLease = nextLease;
     state.rotationGeneration = generation;
+    this.watchCurrent(route, task);
     void task.ready.then(
       () => {
         if (state.next !== task || this.stopped || this.paused) return;
-        this.beginOverlap(route, state, task);
+        this.beginOverlap(state, task);
       },
       () => {
         if (state.next !== task) return;
@@ -169,10 +172,17 @@ export class RealtimeAsrSession {
       return;
     }
     const state = this.state(frame.inputRoute);
+    if (
+      !frame.isSilence &&
+      frame.monotonicTimeNs !== undefined &&
+      this.sessionMonotonicOriginNs === undefined
+    ) {
+      this.sessionMonotonicOriginNs = frame.monotonicTimeNs;
+    }
     const tasks = [state.current, state.next].filter(
       (task): task is QwenStreamingTask => task !== undefined,
     );
-    for (const task of tasks) task.sendFrame(frame);
+    for (const task of tasks) task.sendFrame(frame, this.sessionMonotonicOriginNs);
   }
 
   /** Run expiry checks from an injected clock or a session loop. */
@@ -191,34 +201,62 @@ export class RealtimeAsrSession {
       const renewBefore = this.options.renewBeforeMs ?? 300_000;
       if (this.clock.now() < expiry - renewBefore) continue;
       state.renewing = true;
+      const sourceTask = state.current;
+      const sourceRotationGeneration = state.rotationGeneration;
       this.diagnose({
         code: 'lease_expiring',
         inputRoute: route,
-        taskId: state.current.taskId,
-        taskRotationGeneration: state.current.taskRotationGeneration,
+        taskId: sourceTask.taskId,
+        taskRotationGeneration: sourceTask.taskRotationGeneration,
         detail: 'requesting_next_lease',
       });
-      void provider
-        .acquire({
+      let acquisition: Promise<AsrLease>;
+      try {
+        acquisition = provider.acquire({
           inputRoute: route,
           sessionId: this.options.sessionId,
           sessionGeneration: this.options.sessionGeneration,
           previousLeaseId: state.lease.leaseId,
-        })
-        .then(
-          (lease) => {
-            state.renewing = false;
-            if (!this.stopped && !this.paused) this.rotateRoute(route, lease);
-          },
-          () => {
-            state.renewing = false;
-            this.diagnose({
-              code: 'rotation_failed',
-              inputRoute: route,
-              detail: 'lease_acquire_failed',
-            });
-          },
-        );
+        });
+      } catch {
+        state.renewing = false;
+        this.diagnose({
+          code: 'rotation_failed',
+          inputRoute: route,
+          detail: 'lease_acquire_failed',
+        });
+        continue;
+      }
+      void acquisition.then(
+        (lease) => {
+          state.renewing = false;
+          if (
+            !this.stopped &&
+            !this.paused &&
+            this.routes.get(route) === state &&
+            state.current === sourceTask &&
+            state.rotationGeneration === sourceRotationGeneration
+          ) {
+            try {
+              this.rotateRoute(route, lease);
+            } catch {
+              this.diagnose({
+                code: 'rotation_failed',
+                inputRoute: route,
+                detail: 'replacement_start_failed',
+              });
+            }
+          }
+        },
+        () => {
+          state.renewing = false;
+          this.diagnose({
+            code: 'rotation_failed',
+            inputRoute: route,
+            detail: 'lease_acquire_failed',
+          });
+        },
+      );
     }
   }
 
@@ -244,11 +282,15 @@ export class RealtimeAsrSession {
     const state = this.state(route);
     state.current?.stop('disconnect');
     state.next?.stop('disconnect');
+    for (const task of this.draining) {
+      if (task.inputRoute === route) task.stop('disconnect');
+    }
     this.clearOverlap(state);
     state.current = undefined;
     state.next = undefined;
     state.lease = undefined;
     state.nextLease = undefined;
+    state.renewing = false;
   }
 
   stop(): void {
@@ -266,30 +308,34 @@ export class RealtimeAsrSession {
   activeTaskCount(route?: InputRoute): number {
     if (route) {
       const state = this.state(route);
-      return Number(state.current !== undefined) + Number(state.next !== undefined);
+      return (
+        Number(state.current !== undefined) +
+        Number(state.next !== undefined) +
+        [...this.draining].filter((task) => task.inputRoute === route).length
+      );
     }
     return this.taskCount();
   }
 
-  private beginOverlap(route: InputRoute, state: RouteState, replacement: QwenStreamingTask): void {
+  private beginOverlap(state: RouteState, replacement: QwenStreamingTask): void {
     const old = state.current;
     if (state.next !== replacement || this.stopped || this.paused) return;
     if (!old) {
-      this.promote(route, state, replacement);
+      this.promote(state, replacement);
       return;
     }
     const overlapMs = Math.max(0, this.options.overlapMs ?? 30_000);
     state.overlapEndsAt = this.clock.now() + overlapMs;
     if (overlapMs === 0) {
-      this.promote(route, state, replacement);
+      this.promote(state, replacement);
       return;
     }
     state.overlapHandle = this.clock.setTimeout(() => {
-      if (state.next === replacement) this.promote(route, state, replacement);
+      if (state.next === replacement) this.promote(state, replacement);
     }, overlapMs);
   }
 
-  private promote(route: InputRoute, state: RouteState, replacement: QwenStreamingTask): void {
+  private promote(state: RouteState, replacement: QwenStreamingTask): void {
     if (state.next !== replacement) return;
     const old = state.current;
     this.clearOverlap(state);
@@ -297,35 +343,44 @@ export class RealtimeAsrSession {
     state.lease = state.nextLease;
     state.next = undefined;
     state.nextLease = undefined;
-    if (old && old !== replacement) void old.finish().catch(() => undefined);
-    this.watchCurrent(route, replacement);
+    if (old && old !== replacement && !old.isTerminal()) {
+      this.draining.add(old);
+      void old.finish().then(
+        () => this.draining.delete(old),
+        () => this.draining.delete(old),
+      );
+    }
   }
 
   private watchCurrent(route: InputRoute, task: QwenStreamingTask): void {
     void task.finished.then(
-      () => {
-        const state = this.state(route);
-        if (state.current === task) {
-          state.current = undefined;
-          state.lease = undefined;
-        }
-        if (state.next === task) {
-          state.next = undefined;
-          state.nextLease = undefined;
-        }
-      },
-      () => {
-        const state = this.state(route);
-        if (state.current === task) {
-          state.current = undefined;
-          state.lease = undefined;
-        }
-        if (state.next === task) {
-          state.next = undefined;
-          state.nextLease = undefined;
-        }
-      },
+      () => this.removeFinishedTask(route, task),
+      () => this.removeFinishedTask(route, task),
     );
+  }
+
+  private removeFinishedTask(route: InputRoute, task: QwenStreamingTask): void {
+    this.draining.delete(task);
+    const state = this.state(route);
+    if (state.current === task) {
+      state.current = undefined;
+      state.lease = undefined;
+      if (state.next) this.promote(state, state.next);
+    }
+    if (state.next === task) {
+      this.clearOverlap(state);
+      state.next = undefined;
+      state.nextLease = undefined;
+      if (state.current) {
+        this.diagnose({
+          code: 'rotation_failed',
+          inputRoute: route,
+          taskId: task.taskId,
+          taskRotationGeneration: task.taskRotationGeneration,
+          detail: 'replacement_task_failed',
+        });
+      }
+    }
   }
 
   private createTask(
@@ -352,11 +407,14 @@ export class RealtimeAsrSession {
       this.clearOverlap(state);
       state.current?.stop(reason);
       state.next?.stop(reason);
+      for (const task of this.draining) task.stop(reason);
       state.current = undefined;
       state.next = undefined;
       state.lease = undefined;
       state.nextLease = undefined;
+      state.renewing = false;
     }
+    this.draining.clear();
   }
 
   private clearOverlap(state: RouteState): void {
@@ -380,7 +438,7 @@ export class RealtimeAsrSession {
     let count = 0;
     for (const state of this.routes.values())
       count += Number(state.current !== undefined) + Number(state.next !== undefined);
-    return count;
+    return count + this.draining.size;
   }
 
   private validateLease(route: InputRoute, lease: AsrLease): void {

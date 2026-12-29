@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  createAuthorizedWebSocketFactory,
   RealtimeAsrSession,
   type AsrLease,
   type AsrWebSocket,
@@ -84,6 +85,10 @@ class FakeSocket implements AsrWebSocket {
     this.onmessage?.({ data });
   }
 
+  messageStandard(data: string): void {
+    this.onmessage?.(new MessageEvent('message', { data }));
+  }
+
   fail(): void {
     this.onerror?.({});
   }
@@ -101,10 +106,15 @@ const lease = (service: AsrLease['service'] = 'asr31', suffix = 'one'): AsrLease
   service,
 });
 
-const frame = (route: AudioFrame['inputRoute'], generation = 7): AudioFrame => ({
+const frame = (
+  route: AudioFrame['inputRoute'],
+  generation = 7,
+  monotonicTimeNs?: bigint,
+): AudioFrame => ({
   inputRoute: route,
   sessionGeneration: generation,
   pcm: new Uint8Array(3_200),
+  ...(monotonicTimeNs === undefined ? {} : { monotonicTimeNs }),
 });
 
 const taskStarted = (taskId: string) =>
@@ -198,13 +208,14 @@ describe('realtime ASR adapter', () => {
     const oldTask = session.startRoute('systemAudio', lease('asr31', 'old'));
     sockets[0]?.open();
     sockets[0]?.message(taskStarted(oldTask.taskId));
+    session.sendFrame(frame('systemAudio', 7, 1_000_000_000n));
     clock.advance(30_000);
     const newTask = session.rotateRoute('systemAudio', lease('asr31', 'new'));
     sockets[1]?.open();
     sockets[1]?.message(taskStarted(newTask.taskId));
     await Promise.resolve();
-    session.sendFrame(frame('systemAudio'));
-    expect(sockets[0]?.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(1);
+    session.sendFrame(frame('systemAudio', 7, 31_000_000_000n));
+    expect(sockets[0]?.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(2);
     expect(sockets[1]?.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(1);
     sockets[0]?.message(
       result(oldTask.taskId, {
@@ -243,6 +254,169 @@ describe('realtime ASR adapter', () => {
     await Promise.resolve();
     expect(usage).toHaveLength(2);
     expect(new Set((usage as Array<{ taskId: string }>).map((entry) => entry.taskId)).size).toBe(2);
+  });
+
+  it('accepts standard MessageEvent data and rejects early results before task-started', () => {
+    const { sockets, events, diagnostics, session } = setup();
+    const task = session.startRoute('microphone', lease());
+    sockets[0]!.open();
+    sockets[0]!.messageStandard(taskStarted(task.taskId));
+    session.sendFrame(frame('microphone'));
+    expect(sockets[0]!.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(1);
+    const second = session.startRoute('systemAudio', lease('asr31', 'early'));
+    sockets[1]!.open();
+    sockets[1]!.messageStandard(
+      result(second.taskId, {
+        sentence_id: 1,
+        begin_time: 0,
+        end_time: 1,
+        text: '早到',
+        sentence_end: true,
+      }),
+    );
+    expect(events).toHaveLength(0);
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: 'provider_protocol', detail: 'result_before_task_started' }),
+    );
+  });
+
+  it('times out a handshake and rejects a third frame when bufferedAmount already holds two', () => {
+    const { clock, sockets, diagnostics, session } = setup();
+    session.startRoute('microphone', lease());
+    clock.advance(10_001);
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: 'provider_protocol', detail: 'task_start_timeout' }),
+    );
+    const ready = session.startRoute('systemAudio', lease('asr31', 'buffered'));
+    sockets[1]!.open();
+    sockets[1]!.message(taskStarted(ready.taskId));
+    sockets[1]!.bufferedAmount = 6_400;
+    session.sendFrame(frame('systemAudio'));
+    expect(sockets[1]!.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(0);
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: 'task_backpressure', inputRoute: 'systemAudio' }),
+    );
+  });
+
+  it('ignores a lease acquisition that resolves after route disconnect', async () => {
+    const clock = new ManualClock();
+    const sockets: FakeSocket[] = [];
+    let resolveLease!: (next: AsrLease) => void;
+    const session = new RealtimeAsrSession({
+      sessionId: 'session-1',
+      sessionGeneration: 7,
+      sessionStartedAtMs: 1_000,
+      endpoint: 'wss://example.invalid/asr',
+      region: 'cn-beijing',
+      clock,
+      idFactory: (() => {
+        let n = 0;
+        return () => 'late-' + String(++n);
+      })(),
+      webSocketFactory: () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      leaseProvider: {
+        acquire: () =>
+          new Promise<AsrLease>((resolve) => {
+            resolveLease = resolve;
+          }),
+      },
+      renewBeforeMs: 5_000,
+    });
+    const initial = {
+      ...lease('asr31', 'disconnect-expiry'),
+      expiresAt: '1970-01-01T00:00:40.000Z',
+    };
+    session.startRoute('microphone', initial);
+    sockets[0]!.open();
+    sockets[0]!.message(taskStarted('late-1'));
+    clock.advance(36_000);
+    session.tick();
+    session.disconnect('microphone');
+    resolveLease(lease('asr31', 'late-result'));
+    await Promise.resolve();
+    expect(sockets).toHaveLength(1);
+    expect(session.activeTaskCount('microphone')).toBe(0);
+  });
+
+  it('cancels overlap when the replacement fails and keeps the old task healthy', async () => {
+    const { clock, sockets, session } = setup();
+    const oldTask = session.startRoute('microphone', lease('asr31', 'old-failure'));
+    sockets[0]!.open();
+    sockets[0]!.message(taskStarted(oldTask.taskId));
+    const newTask = session.rotateRoute('microphone', lease('asr31', 'new-failure'));
+    sockets[1]!.open();
+    sockets[1]!.message(taskStarted(newTask.taskId));
+    await Promise.resolve();
+    sockets[1]!.fail();
+    await Promise.resolve();
+    clock.advance(30_000);
+    expect(
+      sockets[0]!.sent.filter(
+        (entry) => typeof entry === 'string' && entry.includes('finish-task'),
+      ),
+    ).toHaveLength(0);
+    expect(session.activeTaskCount('microphone')).toBe(1);
+    session.sendFrame(frame('microphone'));
+    expect(sockets[0]!.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(1);
+  });
+
+  it('sets heartbeat in run-task and sends silence only after live input is idle', () => {
+    const clock = new ManualClock();
+    const sockets: FakeSocket[] = [];
+    const session = new RealtimeAsrSession({
+      sessionId: 'session-1',
+      sessionGeneration: 7,
+      sessionStartedAtMs: 1_000,
+      endpoint: 'wss://example.invalid/asr',
+      region: 'cn-beijing',
+      clock,
+      heartbeatIntervalMs: 10_000,
+      idFactory: (() => {
+        let n = 0;
+        return () => 'heartbeat-' + String(++n);
+      })(),
+      webSocketFactory: () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    const task = session.startRoute('microphone', lease());
+    sockets[0]!.open();
+    const run = JSON.parse(String(sockets[0]!.sent[0])) as {
+      payload: { parameters: { heartbeat?: boolean } };
+    };
+    expect(run.payload.parameters.heartbeat).toBe(true);
+    sockets[0]!.message(taskStarted(task.taskId));
+    session.sendFrame(frame('microphone'));
+    clock.advance(5_000);
+    expect(sockets[0]!.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(1);
+    clock.advance(5_000);
+    expect(sockets[0]!.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(2);
+  });
+
+  it('provides an authorization-header factory without making a connection by default', () => {
+    let seen: { endpoint: string; headers: Readonly<Record<string, string>> } | undefined;
+    const factory = createAuthorizedWebSocketFactory((endpoint, options) => {
+      seen = { endpoint, headers: options.headers };
+      return new FakeSocket();
+    });
+    factory({
+      endpoint: 'wss://example.invalid/asr',
+      region: 'cn-beijing',
+      model: 'qwen',
+      taskId: 'task',
+      authorization: 'Bearer secret',
+      leaseId: 'lease',
+    });
+    expect(seen).toEqual({
+      endpoint: 'wss://example.invalid/asr',
+      headers: { Authorization: 'Bearer secret', 'x-dashscope-region': 'cn-beijing' },
+    });
   });
 
   it('isolates a slow task at the two frame bound and keeps a separate route alive', () => {

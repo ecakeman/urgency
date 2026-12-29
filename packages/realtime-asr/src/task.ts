@@ -52,7 +52,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function eventData(event: unknown): unknown {
-  if (isRecord(event) && Object.prototype.hasOwnProperty.call(event, 'data')) {
+  if (isRecord(event) && 'data' in event) {
     return event.data;
   }
   return event;
@@ -143,6 +143,10 @@ export class QwenStreamingTask implements AsrTaskHandle {
   private readonly idFactory: () => string;
   private readonly taskStartedAtMs: number;
   private readonly sessionStartedAtMs: number;
+  private startupTimeoutHandle: unknown;
+  private finishTimeoutHandle: unknown;
+  private timelineOffsetMs: number | undefined;
+  private lastLiveFrameAtMs: number;
   private readonly readyResolve: () => void;
   private readonly readyReject: (reason?: unknown) => void;
   private readonly finishedResolve: () => void;
@@ -173,6 +177,7 @@ export class QwenStreamingTask implements AsrTaskHandle {
       clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     };
     this.idFactory = context.options.idFactory ?? (() => crypto.randomUUID());
+    this.lastLiveFrameAtMs = this.clock.now();
 
     let resolveReady!: () => void;
     let rejectReady!: (reason?: unknown) => void;
@@ -208,13 +213,19 @@ export class QwenStreamingTask implements AsrTaskHandle {
       attach(this.socket, 'message', (event) => this.handleMessage(event));
       attach(this.socket, 'error', (event) => this.handleError(event));
       attach(this.socket, 'close', (event) => this.handleClose(event));
+      const timeout = this.options.taskStartTimeoutMs ?? 10_000;
+      this.startupTimeoutHandle = this.clock.setTimeout(() => {
+        if (!this.started && !this.stopped && !this.completed) {
+          this.fail('provider_protocol', 'task_start_timeout');
+        }
+      }, timeout);
       if (this.socket.readyState === OPEN) this.handleOpen();
     } catch (error) {
       this.fail('socket_error', safeDetail(error, 'websocket_factory_failed'));
     }
   }
 
-  sendFrame(frame: AudioFrame): boolean {
+  sendFrame(frame: AudioFrame, sessionOriginNs?: bigint): boolean {
     if (this.stopped || this.completed || this.finishing) return false;
     if (!this.started) {
       this.diagnose('task_not_ready', 'task_started_not_received');
@@ -224,7 +235,21 @@ export class QwenStreamingTask implements AsrTaskHandle {
       this.diagnose('invalid_frame', 'pcm_frame_must_be_3200_bytes');
       return false;
     }
-    if (this.pendingSends >= 2 || (this.socket?.bufferedAmount ?? 0) > FRAME_BYTES * 2) {
+    if (!frame.isSilence) {
+      this.lastLiveFrameAtMs = this.clock.now();
+      if (
+        frame.monotonicTimeNs !== undefined &&
+        sessionOriginNs !== undefined &&
+        this.timelineOffsetMs === undefined
+      ) {
+        const deltaNs = frame.monotonicTimeNs - sessionOriginNs;
+        const deltaMs = Number(deltaNs) / 1_000_000;
+        if (Number.isSafeInteger(Math.trunc(deltaMs)) && deltaMs >= 0) {
+          this.timelineOffsetMs = deltaMs;
+        }
+      }
+    }
+    if (this.pendingSends >= 2 || (this.socket?.bufferedAmount ?? 0) >= FRAME_BYTES * 2) {
       this.fail('task_backpressure', 'two_frame_send_bound_exceeded');
       return false;
     }
@@ -270,16 +295,26 @@ export class QwenStreamingTask implements AsrTaskHandle {
         header: { action: 'finish-task', task_id: this.taskId, streaming: 'duplex' },
         payload: { input: {} },
       });
+      const timeout = this.options.finishTimeoutMs ?? 15_000;
+      this.finishTimeoutHandle = this.clock.setTimeout(() => {
+        if (this.finishing && !this.completed)
+          this.fail('provider_protocol', 'task_finish_timeout');
+      }, timeout);
     } catch {
       this.fail('task_send_failed', 'finish_task_send_failed');
     }
     await this.finished;
   }
 
+  isTerminal(): boolean {
+    return this.completed || this.stopped;
+  }
+
   stop(reason: 'pause' | 'emergencyStop' | 'disconnect' = 'disconnect'): void {
     if (this.stopped || this.completed) return;
     this.stopped = true;
     this.clearHeartbeat();
+    this.clearTimeouts();
     if (!this.started) this.readyReject(new Error('ASR task stopped before task-started'));
     this.finishedResolve();
     this.reportStatus(reason === 'pause' ? 'paused' : 'stopped');
@@ -302,7 +337,13 @@ export class QwenStreamingTask implements AsrTaskHandle {
           task: 'asr',
           function: 'recognition',
           model: this.options.model ?? 'qwen-audio-3.1-asr-flash-streaming',
-          parameters: { format: 'pcm', sample_rate: 16_000 },
+          parameters: {
+            format: 'pcm',
+            sample_rate: 16_000,
+            ...(this.options.heartbeatIntervalMs && this.options.heartbeatIntervalMs > 0
+              ? { heartbeat: true }
+              : {}),
+          },
           input: {},
         },
       });
@@ -321,12 +362,20 @@ export class QwenStreamingTask implements AsrTaskHandle {
     const eventName = message.header.event;
     if (eventName === 'task-started') {
       this.started = true;
+      if (this.startupTimeoutHandle !== undefined) {
+        this.clock.clearTimeout(this.startupTimeoutHandle);
+        this.startupTimeoutHandle = undefined;
+      }
       this.reportStatus('ready');
       this.readyResolve();
       this.startHeartbeat();
       return;
     }
     if (eventName === 'result-generated') {
+      if (!this.started) {
+        this.diagnose('provider_protocol', 'result_before_task_started');
+        return;
+      }
       this.handleResult(message);
       return;
     }
@@ -335,10 +384,7 @@ export class QwenStreamingTask implements AsrTaskHandle {
       return;
     }
     if (eventName === 'task-failed') {
-      this.fail(
-        'provider_task_failed',
-        safeDetail(message.header.error_code, 'provider_task_failed'),
-      );
+      this.fail('provider_task_failed', 'provider_task_failed');
       return;
     }
     this.diagnose('provider_protocol', 'unknown_provider_event');
@@ -369,7 +415,7 @@ export class QwenStreamingTask implements AsrTaskHandle {
     if (sentence.sentence_end === true) {
       const providerStartMs = numberValue(sentence.begin_time);
       const providerEndMs = numberValue(sentence.end_time);
-      const taskOffsetMs = this.taskStartedAtMs - this.sessionStartedAtMs;
+      const taskOffsetMs = this.timelineOffsetMs ?? this.taskStartedAtMs - this.sessionStartedAtMs;
       const startMs =
         providerStartMs === undefined ? undefined : Math.trunc(taskOffsetMs + providerStartMs);
       const endMs =
@@ -397,6 +443,7 @@ export class QwenStreamingTask implements AsrTaskHandle {
     this.completed = true;
     this.finishing = false;
     this.clearHeartbeat();
+    this.clearTimeouts();
     const usage = message.payload?.usage;
     if (!usage || !this.toUsageReport(usage)) {
       this.diagnose('provider_protocol', 'task_finished_usage_missing');
@@ -427,12 +474,15 @@ export class QwenStreamingTask implements AsrTaskHandle {
       this.lease.service === 'asr31' &&
       inputTokens !== undefined &&
       outputTokens !== undefined &&
-      totalTokens !== undefined &&
       inputTokens >= 0 &&
       outputTokens >= 0 &&
-      totalTokens >= 0
+      (totalTokens === undefined || totalTokens >= 0)
     ) {
-      const value: AsrTokenUsage = { inputTokens, outputTokens, totalTokens };
+      const value: AsrTokenUsage = {
+        inputTokens,
+        outputTokens,
+        ...(totalTokens === undefined ? {} : { totalTokens }),
+      };
       normalized = value;
     }
     if (!normalized || this.usageReported) return undefined;
@@ -447,6 +497,7 @@ export class QwenStreamingTask implements AsrTaskHandle {
       leaseId: this.lease.leaseId,
       service: this.lease.service,
       usage: normalized,
+      createdAt: timestamp(this.clock.now()),
     };
     try {
       const result = this.options.onUsage?.(report);
@@ -475,10 +526,12 @@ export class QwenStreamingTask implements AsrTaskHandle {
     if (!interval || interval <= 0 || !this.clock.setInterval) return;
     this.heartbeatHandle = this.clock.setInterval(() => {
       if (!this.started || this.finishing || this.stopped || this.completed) return;
+      if (this.clock.now() - this.lastLiveFrameAtMs < interval) return;
       this.sendFrame({
         inputRoute: this.inputRoute,
         sessionGeneration: this.options.sessionGeneration,
         pcm: new Uint8Array(FRAME_BYTES),
+        isSilence: true,
       });
     }, interval);
   }
@@ -487,6 +540,17 @@ export class QwenStreamingTask implements AsrTaskHandle {
     if (this.heartbeatHandle !== undefined && this.clock.clearInterval) {
       this.clock.clearInterval(this.heartbeatHandle);
       this.heartbeatHandle = undefined;
+    }
+  }
+
+  private clearTimeouts(): void {
+    if (this.startupTimeoutHandle !== undefined) {
+      this.clock.clearTimeout(this.startupTimeoutHandle);
+      this.startupTimeoutHandle = undefined;
+    }
+    if (this.finishTimeoutHandle !== undefined) {
+      this.clock.clearTimeout(this.finishTimeoutHandle);
+      this.finishTimeoutHandle = undefined;
     }
   }
 
@@ -511,6 +575,7 @@ export class QwenStreamingTask implements AsrTaskHandle {
     this.completed = true;
     this.finishing = false;
     this.clearHeartbeat();
+    this.clearTimeouts();
     this.diagnose(code, detail);
     this.readyReject(new Error(detail));
     this.finishedReject(new Error(detail));

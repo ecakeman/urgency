@@ -16,12 +16,13 @@ export interface AudioFrame {
   readonly sessionGeneration: number;
   readonly pcm: Uint8Array;
   readonly monotonicTimeNs?: bigint;
+  readonly isSilence?: boolean;
 }
 
 export interface AsrTokenUsage {
   readonly inputTokens: number;
   readonly outputTokens: number;
-  readonly totalTokens: number;
+  readonly totalTokens?: number;
 }
 
 export interface AsrDurationUsage {
@@ -40,6 +41,7 @@ export interface AsrUsageReport {
   readonly leaseId: string;
   readonly service: AsrService;
   readonly usage: AsrUsage;
+  readonly createdAt: string;
 }
 
 export type AsrDiagnosticCode =
@@ -122,6 +124,24 @@ export interface WebSocketFactoryOptions {
 
 export type WebSocketFactory = (options: WebSocketFactoryOptions) => AsrWebSocket;
 
+/** Adapter for the Node ws constructor; tests can provide a deterministic factory instead. */
+export type AuthorizedWebSocketConstructor = (
+  endpoint: string,
+  options: { readonly headers: Readonly<Record<string, string>> },
+) => AsrWebSocket;
+
+export function createAuthorizedWebSocketFactory(
+  constructor: AuthorizedWebSocketConstructor,
+): WebSocketFactory {
+  return (options) =>
+    constructor(options.endpoint, {
+      headers: {
+        Authorization: options.authorization,
+        'x-dashscope-region': options.region,
+      },
+    });
+}
+
 export interface LeaseProvider {
   acquire(input: {
     readonly inputRoute: InputRoute;
@@ -163,6 +183,8 @@ export interface RealtimeAsrOptions {
   readonly renewBeforeMs?: number;
   readonly overlapMs?: number;
   readonly heartbeatIntervalMs?: number;
+  readonly taskStartTimeoutMs?: number;
+  readonly finishTimeoutMs?: number;
   /** Wall-clock anchor captured once for this session; task times are offsets from it. */
   readonly sessionStartedAtMs?: number;
 }
