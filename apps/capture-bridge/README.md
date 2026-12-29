@@ -30,4 +30,3 @@ The Windows runner starts the Main controller and a separate Node utility child 
 4. On Windows, invoke test/windows-synthetic-smoke.ps1 with NodeExecutable, SmokeModule, UtilityModule and CaptureHostExecutable paths.
 
 The bundle and helper are local test artifacts under ignored artifacts directories. These checks do not claim real WASAPI devices, real ASR, installer/signing, target-machine compatibility or the full C1-A 30/60-minute gates.
-
