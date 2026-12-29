@@ -965,6 +965,86 @@ describe('meeting session content regressions', () => {
     expect(session.getNodeSnapshot().currentCard?.continuations).toHaveLength(1);
   });
 
+  it('retires a pending first focus when an explicit transfer arrives before any card exists', async () => {
+    const synthetic = createSyntheticModelAdapter();
+    let releaseFirst: (() => void) | undefined;
+    const model: MeetingModelAdapter = {
+      generate: (context, feedback) => {
+        if (context.request.requestKind === 'newFocus' && releaseFirst === undefined) {
+          return new Promise((resolve) => {
+            releaseFirst = () =>
+              resolve({
+                kind: 'newFocus',
+                focus: context.evidence[0]!.textExcerpt,
+                naturalSupplement: '旧议题不应在换题后发布。',
+                speakableExpression: '请确认培训安排。',
+                sourceIds: [context.request.sourceIds[0]!],
+              });
+          });
+        }
+        return synthetic.generate(context, feedback);
+      },
+    };
+    const session = createMeetingSession({ model });
+    await session.apply(started());
+    await session.apply(final('pending-without-card', 1, '你能把培训的时间和地点发过来吗？'));
+    while (releaseFirst === undefined) await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const transfer = await session.apply(
+      final('transfer-without-card', 2, '培训议题已结束，接下来讨论交通安排。'),
+    );
+    expect(transfer.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(
+      false,
+    );
+    releaseFirst();
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard).toBeNull();
+
+    await session.apply(
+      final('post-transfer-opportunity', 3, '请你确认交通安排的负责人，可以吗？'),
+    );
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard?.focus).toContain('交通安排的负责人');
+  });
+
+  it('keeps a pending first focus for an ordinary same-topic statement before the card exists', async () => {
+    const synthetic = createSyntheticModelAdapter();
+    let releaseFirst: (() => void) | undefined;
+    const model: MeetingModelAdapter = {
+      generate: (context, feedback) => {
+        if (context.request.requestKind === 'newFocus' && releaseFirst === undefined) {
+          return new Promise((resolve) => {
+            releaseFirst = () =>
+              resolve({
+                kind: 'newFocus',
+                focus: context.evidence[0]!.textExcerpt,
+                naturalSupplement: '保留培训议题的请求。',
+                speakableExpression: '请确认培训的时间和地点。',
+                sourceIds: [context.request.sourceIds[0]!],
+              });
+          });
+        }
+        return synthetic.generate(context, feedback);
+      },
+    };
+    const session = createMeetingSession({ model });
+    await session.apply(started());
+    await session.apply(
+      final('ordinary-pending-without-card', 1, '你能把培训的时间和地点发过来吗？'),
+    );
+    while (releaseFirst === undefined) await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const ordinary = await session.apply(
+      final('ordinary-before-card', 2, '培训材料已经发给参会者。'),
+    );
+    expect(ordinary.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(
+      false,
+    );
+    releaseFirst();
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard?.focus).toContain('培训');
+  });
+
   it('does not let an unresolved role hide a settled conditional consequence', async () => {
     const model: MeetingModelAdapter = {
       generate: (context) => ({

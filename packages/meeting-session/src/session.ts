@@ -461,7 +461,7 @@ class MeetingSessionImpl implements MeetingSession {
     projection: Readonly<RendererState>;
   }): { kind: 'none' } | { kind: 'request'; request: ModelRequest; requestEventId: string } {
     const currentCard = this.currentCard;
-    if (input.trigger === 'meeting-final' && currentCard !== null) {
+    if (input.trigger === 'meeting-final') {
       const transfer = input.sources
         .filter((source) => source.sourceKind === 'meetingQuote')
         .some((source) => isTopicTransfer(source.text));
