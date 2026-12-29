@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   CAPTURE_CONTROL_FORMAT_VERSION,
   CAPTURE_FRAME_VERSION,
+  MAX_CONTROL_LINE_CHARACTERS,
   CaptureControlLineDecoder,
   CaptureTransportError,
   LocalCaptureReceiver,
@@ -11,6 +12,7 @@ import {
   encodeCaptureFrame,
   type CaptureControlBinding,
   type CaptureControlCommand,
+  type CaptureControlMessage,
   type CaptureControlStatus,
   type CaptureFrame,
 } from '@urgency/capture-transport';
@@ -139,6 +141,39 @@ describe('A3 strict control and status JSON Lines', () => {
     );
     expectErrorCode(
       () => decodeCaptureControlLine(JSON.stringify({ ...baseStatus, formatVersion: 2 }), binding),
+      'invalid_control',
+    );
+  });
+
+  it('turns hostile runtime input and oversized lines into invalid_control', () => {
+    expectErrorCode(
+      () => decodeCaptureControlLine(null as unknown as string, binding),
+      'invalid_control',
+    );
+    expectErrorCode(
+      () => encodeCaptureControlLine(null as unknown as CaptureControlStatus),
+      'invalid_control',
+    );
+    expectErrorCode(
+      () =>
+        encodeCaptureControlLine({
+          ...statusMessage('capturing'),
+          metadata: 1n,
+        } as unknown as CaptureControlStatus),
+      'invalid_control',
+    );
+    expectErrorCode(
+      () => decodeCaptureControlLine('x'.repeat(MAX_CONTROL_LINE_CHARACTERS + 1), binding),
+      'invalid_control',
+    );
+
+    const decoder = new CaptureControlLineDecoder(binding);
+    expectErrorCode(
+      () => decoder.push(null as unknown as string, () => undefined),
+      'invalid_control',
+    );
+    expectErrorCode(
+      () => decoder.push('', null as unknown as (message: CaptureControlMessage) => void),
       'invalid_control',
     );
   });

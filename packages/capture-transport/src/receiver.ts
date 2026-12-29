@@ -33,6 +33,9 @@ export class LocalCaptureReceiver {
   private readonly routes: Readonly<Record<InputRoute, RouteState>>;
 
   constructor(options: LocalCaptureReceiverOptions) {
+    if (typeof options !== 'object' || options === null) {
+      throw new CaptureTransportError('invalid_frame', 'Receiver options must be an object');
+    }
     if (!IdentifierSchema.safeParse(options.sessionId).success) {
       throw new CaptureTransportError('invalid_frame', 'sessionId must be a non-blank identifier');
     }
@@ -64,6 +67,10 @@ export class LocalCaptureReceiver {
     }
     if (state.status === 'fault') {
       throw new CaptureTransportError('stopped', 'Capture pipe is faulted');
+    }
+    if (!(chunk instanceof Uint8Array)) {
+      this.failRoute(state);
+      throw new CaptureTransportError('invalid_frame', 'Capture pipe data must be a Uint8Array');
     }
     if (chunk.byteLength > 0 && state.entryMode === 'record') {
       this.failRoute(state);

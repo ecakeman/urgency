@@ -50,6 +50,10 @@ function invalidFrame(message: string): never {
   throw new CaptureTransportError('invalid_frame', message);
 }
 
+function isObject(value: unknown): value is object {
+  return typeof value === 'object' && value !== null;
+}
+
 function assertGeneration(value: number): void {
   if (!Number.isSafeInteger(value) || value < 0) {
     invalidFrame('sessionGeneration must be a non-negative safe integer');
@@ -63,6 +67,9 @@ function assertMonotonicTime(value: bigint): void {
 }
 
 function assertFrame(frame: CaptureFrame): void {
+  if (!isObject(frame)) {
+    invalidFrame('Capture frame must be an object');
+  }
   if (frame.version !== CAPTURE_FRAME_VERSION) {
     invalidFrame('Unsupported capture frame version');
   }
@@ -163,6 +170,16 @@ export class CaptureFrameStreamDecoder {
     onFrame: (frame: CaptureFrame) => void,
     canStartFrame: () => boolean = () => true,
   ): void {
+    if (!(chunk instanceof Uint8Array)) {
+      invalidFrame('Capture stream chunk must be a Uint8Array');
+    }
+    if (typeof onFrame !== 'function') {
+      invalidFrame('Capture stream callback must be a function');
+    }
+    if (typeof canStartFrame !== 'function') {
+      invalidFrame('Capture stream capacity check must be a function');
+    }
+
     let offset = 0;
     while (offset < chunk.byteLength) {
       if (this.receivedBytes === 0 && !this.hasReservation) {

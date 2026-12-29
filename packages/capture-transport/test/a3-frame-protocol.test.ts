@@ -127,6 +127,26 @@ describe('A3 bounded capture frame protocol', () => {
     expect(receiver.status('microphone')).toBe('fault');
   });
 
+  it('turns hostile runtime inputs into capture protocol errors', () => {
+    expectErrorCode(() => encodeCaptureFrame(null as unknown as CaptureFrame), 'invalid_frame');
+    expectErrorCode(
+      () => new CaptureFrameStreamDecoder().push(null as unknown as Uint8Array, () => undefined),
+      'invalid_frame',
+    );
+
+    for (const invalidChunk of [null, 'not-bytes', 3]) {
+      const receiver = new LocalCaptureReceiver({
+        sessionId: 'synthetic-session',
+        sessionGeneration: 12,
+      });
+      expectErrorCode(
+        () => receiver.receiveFromPipe('microphone', invalidChunk as unknown as Uint8Array),
+        'invalid_frame',
+      );
+      expect(receiver.status('microphone')).toBe('fault');
+    }
+  });
+
   it('assembles fragmented stream records and rejects an incomplete record at EOF', () => {
     const first = encodeCaptureFrame(makeFrame('microphone', 12, 10n));
     const second = encodeCaptureFrame(makeFrame('systemAudio', 12, 20n));

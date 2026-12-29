@@ -92,6 +92,9 @@ function hasExactKeys(record: Record<string, unknown>, keys: string[]): boolean 
 }
 
 function validateBinding(binding: CaptureControlBinding): void {
+  if (!isRecord(binding)) {
+    invalidControl('Control binding must be an object');
+  }
   if (!IdentifierSchema.safeParse(binding.sessionId).success) {
     invalidControl('sessionId must be a non-blank identifier');
   }
@@ -142,6 +145,9 @@ export function decodeCaptureControlLine(
   line: string,
   expected: CaptureControlBinding,
 ): CaptureControlMessage {
+  if (typeof line !== 'string') {
+    invalidControl('Control line must be a string');
+  }
   validateBinding(expected);
   if (line.length === 0 || line.length > MAX_CONTROL_LINE_CHARACTERS || /[\r\n]/u.test(line)) {
     invalidControl('Expected one bounded JSON Lines record without its line delimiter');
@@ -227,12 +233,31 @@ export function decodeCaptureControlLine(
 
 /** Validate and encode one command/status object as a single JSON Lines record. */
 export function encodeCaptureControlLine(message: CaptureControlMessage): string {
-  const line = JSON.stringify(message);
-  decodeCaptureControlLine(line, {
-    sessionId: message.sessionId,
-    sessionGeneration: message.sessionGeneration,
-    inputRoute: message.inputRoute,
-  });
+  if (!isRecord(message)) {
+    invalidControl('Control message must be an object');
+  }
+
+  let line: string;
+  let expected: CaptureControlBinding;
+  try {
+    const serialized = JSON.stringify(message);
+    if (typeof serialized !== 'string') {
+      invalidControl('Control message could not be serialized');
+    }
+    line = serialized;
+    expected = {
+      sessionId: message.sessionId as string,
+      sessionGeneration: message.sessionGeneration as number,
+      inputRoute: message.inputRoute as InputRoute,
+    };
+  } catch (error) {
+    if (error instanceof CaptureTransportError) {
+      throw error;
+    }
+    invalidControl('Control message could not be serialized');
+  }
+
+  decodeCaptureControlLine(line, expected);
   return line + '\n';
 }
 
@@ -245,6 +270,14 @@ export class CaptureControlLineDecoder {
   }
 
   push(chunk: string, onMessage: (message: CaptureControlMessage) => void): void {
+    if (typeof chunk !== 'string') {
+      this.pending = '';
+      invalidControl('Control stream chunk must be a string');
+    }
+    if (typeof onMessage !== 'function') {
+      invalidControl('Control stream callback must be a function');
+    }
+
     let segmentStart = 0;
     for (let index = 0; index < chunk.length; index += 1) {
       if (chunk[index] !== '\n') {
