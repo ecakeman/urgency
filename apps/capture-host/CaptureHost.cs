@@ -96,9 +96,13 @@ internal sealed class CaptureHost : IAsyncDisposable
         }
         finally
         {
+            // Close both production lanes first. StopAsync clears running,
+            // advances the source epoch and drains queued frames before the
+            // process lifetime cancels the pipe writers/watchdog.
+            await Task.WhenAll(
+                _microphone.StopAsync(reportStopped: true),
+                _systemAudio.StopAsync(reportStopped: true));
             _processLifetime.Cancel();
-            await _microphone.StopAsync(reportStopped: true);
-            await _systemAudio.StopAsync(reportStopped: true);
             await Task.WhenAll(microphonePipeTask, systemAudioPipeTask, watchdogTask);
             _microphone.DisposePipe();
             _systemAudio.DisposePipe();
