@@ -513,6 +513,15 @@ export class RealtimeAsrSession {
   }
 
   private reconcileSharedLeases(): void {
+    const renewal = this.sharedRenewal;
+    if (
+      renewal &&
+      ![...this.routes.values()].some(
+        (state) => state.current !== undefined && state.lease?.leaseId === renewal.leaseId,
+      )
+    ) {
+      this.sharedRenewal = undefined;
+    }
     const currentLease = this.sharedCurrentLease;
     if (!currentLease) return;
     const oldLeaseIsActive = [...this.routes.values()].some(
