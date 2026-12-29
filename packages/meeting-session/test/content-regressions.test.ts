@@ -173,6 +173,35 @@ describe('meeting session content regressions', () => {
     expect(session.getRendererState()?.view.kind).toBe('error');
   });
 
+  it('does not ground a claim in a source the draft did not cite', async () => {
+    const model: MeetingModelAdapter = {
+      generate: (context) => ({
+        kind: 'newFocus' as const,
+        focus: '切换安排仍需确认。',
+        naturalSupplement: '会议当前的可用时间是下周五。',
+        speakableExpression: '我可以下周五参加。',
+        sourceIds: [context.request.sourceIds.at(-1)!],
+      }),
+    };
+    const session = createMeetingSession({
+      model,
+      analyzeOpportunity: ({ trigger, evidence }) =>
+        trigger === 'meeting-final' && evidence.length > 1
+          ? {
+              kind: 'request',
+              classification: 'fact-conflict',
+              sourceIds: evidence.map(({ sourceId }) => sourceId),
+            }
+          : { kind: 'none' },
+    });
+    await session.apply(started());
+    await session.apply(final('prior-date', 1, '下周五完成部署安排。'));
+    await session.apply(final('current-focus', 2, '切换安排仍需确认。'));
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard).toBeNull();
+    expect(session.getRendererState()?.view.kind).toBe('error');
+  });
+
   it('cancels pending generation after speech freeze so quality rewrite cannot start another model call', async () => {
     let calls = 0;
     let release: (() => void) | undefined;
