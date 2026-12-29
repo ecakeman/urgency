@@ -1,4 +1,4 @@
-export const STORE_SCHEMA_VERSION = 1;
+export const STORE_SCHEMA_VERSION = 3;
 
 export const MIGRATION_ONE = `
 CREATE TABLE sessions (
@@ -117,5 +117,32 @@ CREATE TABLE usage_outbox (
   usage_json TEXT NOT NULL,
   created_at TEXT NOT NULL,
   send_status TEXT NOT NULL CHECK (send_status = 'pending')
+);
+`;
+
+export const MIGRATION_TWO = `
+CREATE TABLE node_snapshots (
+  session_id TEXT NOT NULL,
+  session_generation INTEGER NOT NULL CHECK (session_generation >= 0),
+  revision INTEGER NOT NULL CHECK (revision > 0),
+  updated_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  PRIMARY KEY (session_id, session_generation),
+  FOREIGN KEY (session_id, session_generation)
+    REFERENCES sessions(session_id, session_generation) ON DELETE CASCADE
+);
+
+CREATE TABLE session_deletions (
+  session_id TEXT NOT NULL,
+  session_generation INTEGER NOT NULL CHECK (session_generation >= 0),
+  requested_at TEXT NOT NULL,
+  PRIMARY KEY (session_id, session_generation)
+);
+`;
+
+/** A one-way identity fence prevents a late Node session from recreating deleted data. */
+export const MIGRATION_THREE = `
+CREATE TABLE deleted_session_fences (
+  identity_hash TEXT PRIMARY KEY NOT NULL CHECK (length(identity_hash) = 64)
 );
 `;
