@@ -154,6 +154,23 @@ export const microphoneDisconnected = (): RouteStatusChangedEvent =>
     }),
   }) as RouteStatusChangedEvent;
 
+export const routeStatusChanged = (
+  inputRoute: 'microphone' | 'systemAudio',
+  overrides: Partial<
+    Omit<
+      InputRouteState,
+      'formatVersion' | 'sessionId' | 'sessionGeneration' | 'inputRoute' | 'updatedAt'
+    >
+  > = {},
+  options: { eventId: string; occurredAt: string; routeUpdatedAt: string },
+): RouteStatusChangedEvent =>
+  ({
+    ...envelope(options.eventId),
+    occurredAt: options.occurredAt,
+    type: 'input.route.statusChanged',
+    route: { ...route(inputRoute, overrides), updatedAt: options.routeUpdatedAt },
+  }) as RouteStatusChangedEvent;
+
 export const sessionPaused = (): SessionPausedEvent =>
   ({
     ...envelope('event-session-paused'),

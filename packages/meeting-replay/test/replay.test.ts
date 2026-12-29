@@ -17,6 +17,7 @@ import {
   microphonePartial,
   microphoneSegmentEnded,
   microphoneSpeechStarted,
+  routeStatusChanged,
   sessionEnded,
   sessionPaused,
   sessionStarted,
@@ -153,6 +154,192 @@ function publishInitialCard() {
 }
 
 describe('meeting replay processor', () => {
+  it('ignores older input-route statuses without changing the view or unrelated pending work', () => {
+    const harness = makeProcessor(requestOpportunity);
+    harness.apply(sessionStarted());
+    const requested = harness.apply(systemAudioFinal());
+    const request = requested.request;
+    expect(request).toBeDefined();
+
+    const micFailedAt = '2026-01-05T09:00:04.000Z';
+    const failure = harness.apply(
+      routeStatusChanged(
+        'microphone',
+        { captureStatus: 'overrun', asrStatus: 'interrupted' },
+        {
+          eventId: 'mic-overrun-at-t4',
+          occurredAt: micFailedAt,
+          routeUpdatedAt: micFailedAt,
+        },
+      ),
+    );
+    expect(failure.status).toBe('applied');
+    expect(failure.projection?.view.kind).toBe('error');
+    const stale = harness.apply(
+      routeStatusChanged(
+        'microphone',
+        {},
+        {
+          eventId: 'mic-capturing-at-t2-arrived-late',
+          occurredAt: '2026-01-05T09:00:05.000Z',
+          routeUpdatedAt: '2026-01-05T09:00:02.000Z',
+        },
+      ),
+    );
+    expect(stale.status).toBe('ignored');
+    expect(stale.trace[0]?.reason).toBe('staleRouteStatus');
+    expect(stale.projection).toEqual(failure.projection);
+    expect(harness.contexts).toHaveLength(1);
+
+    const otherRoute = harness.apply(
+      routeStatusChanged(
+        'systemAudio',
+        {},
+        {
+          eventId: 'system-audio-t3-independent',
+          occurredAt: '2026-01-05T09:00:03.000Z',
+          routeUpdatedAt: '2026-01-05T09:00:03.000Z',
+        },
+      ),
+    );
+    expect(otherRoute.status).toBe('applied');
+    expect(
+      otherRoute.projection?.inputRoutes.find((route) => route.inputRoute === 'microphone')
+        ?.updatedAt,
+    ).toBe(micFailedAt);
+    expect(
+      otherRoute.projection?.inputRoutes.find((route) => route.inputRoute === 'systemAudio')
+        ?.updatedAt,
+    ).toBe('2026-01-05T09:00:03.000Z');
+    expect(otherRoute.projection?.view.kind).toBe('error');
+
+    const published = harness.apply(
+      resultEvent(request!, { kind: 'newFocus', card: cardFor(request!, systemAudioFinal()) }),
+    );
+    expect(published.cardChange.kind).toBe('published');
+  });
+
+  it('uses event order for equal route timestamps and ignores a reverse stale failure', () => {
+    const healthyThenStaleFailure = makeProcessor();
+    healthyThenStaleFailure.apply(sessionStarted());
+    const healthyAtSix = healthyThenStaleFailure.apply(
+      routeStatusChanged(
+        'microphone',
+        {},
+        {
+          eventId: 'mic-healthy-at-t6',
+          occurredAt: '2026-01-05T09:00:06.000Z',
+          routeUpdatedAt: '2026-01-05T09:00:06.000Z',
+        },
+      ),
+    );
+    const staleFailure = healthyThenStaleFailure.apply(
+      routeStatusChanged(
+        'microphone',
+        { captureStatus: 'overrun', asrStatus: 'interrupted' },
+        {
+          eventId: 'mic-stale-failure-at-t4',
+          occurredAt: '2026-01-05T09:00:07.000Z',
+          routeUpdatedAt: '2026-01-05T09:00:04.000Z',
+        },
+      ),
+    );
+    expect(healthyAtSix.status).toBe('applied');
+    expect(staleFailure.status).toBe('ignored');
+    expect(staleFailure.projection?.view.kind).toBe('noCard');
+    expect(
+      staleFailure.projection?.inputRoutes.find((route) => route.inputRoute === 'microphone')
+        ?.updatedAt,
+    ).toBe('2026-01-05T09:00:06.000Z');
+
+    const failedThenRecoveredAtSameTime = makeProcessor();
+    failedThenRecoveredAtSameTime.apply(sessionStarted());
+    const sameTimeFailure = failedThenRecoveredAtSameTime.apply(
+      routeStatusChanged(
+        'microphone',
+        { captureStatus: 'overrun', asrStatus: 'interrupted' },
+        {
+          eventId: 'mic-failure-at-t8-first',
+          occurredAt: '2026-01-05T09:00:08.000Z',
+          routeUpdatedAt: '2026-01-05T09:00:08.000Z',
+        },
+      ),
+    );
+    const sameTimeRecovery = failedThenRecoveredAtSameTime.apply(
+      routeStatusChanged(
+        'microphone',
+        {},
+        {
+          eventId: 'mic-recovery-at-t8-second',
+          occurredAt: '2026-01-05T09:00:08.000Z',
+          routeUpdatedAt: '2026-01-05T09:00:08.000Z',
+        },
+      ),
+    );
+    expect(sameTimeFailure.status).toBe('applied');
+    expect(sameTimeRecovery.status).toBe('applied');
+    expect(sameTimeRecovery.projection?.view.kind).toBe('noCard');
+
+    const recoveredThenFailureAtSameTime = makeProcessor();
+    recoveredThenFailureAtSameTime.apply(sessionStarted());
+    recoveredThenFailureAtSameTime.apply(
+      routeStatusChanged(
+        'microphone',
+        {},
+        {
+          eventId: 'mic-recovery-at-t9-first',
+          occurredAt: '2026-01-05T09:00:09.000Z',
+          routeUpdatedAt: '2026-01-05T09:00:09.000Z',
+        },
+      ),
+    );
+    const sameTimeFailureAfterRecovery = recoveredThenFailureAtSameTime.apply(
+      routeStatusChanged(
+        'microphone',
+        { captureStatus: 'overrun', asrStatus: 'interrupted' },
+        {
+          eventId: 'mic-failure-at-t9-second',
+          occurredAt: '2026-01-05T09:00:09.000Z',
+          routeUpdatedAt: '2026-01-05T09:00:09.000Z',
+        },
+      ),
+    );
+    expect(sameTimeFailureAfterRecovery.status).toBe('applied');
+    expect(sameTimeFailureAfterRecovery.projection?.view.kind).toBe('error');
+  });
+
+  it('does not unfreeze the current card when an older route recovery arrives during speech', () => {
+    const published = publishInitialCard();
+    const cardId = published.request!.cardId;
+    const speaking = published.apply(microphoneSpeechStarted());
+    expect(speaking.projection?.status).toBe('user-speaking');
+    expect(currentCard(speaking.projection!)?.cardId).toBe(cardId);
+
+    const failureTime = '2026-01-05T09:00:04.000Z';
+    const failure = published.apply(
+      routeStatusChanged(
+        'microphone',
+        { captureStatus: 'overrun', asrStatus: 'interrupted' },
+        { eventId: 'mic-speech-overrun-t4', occurredAt: failureTime, routeUpdatedAt: failureTime },
+      ),
+    );
+    const staleRecovery = published.apply(
+      routeStatusChanged(
+        'microphone',
+        {},
+        {
+          eventId: 'mic-speech-stale-recovery-t2',
+          occurredAt: '2026-01-05T09:00:05.000Z',
+          routeUpdatedAt: '2026-01-05T09:00:02.000Z',
+        },
+      ),
+    );
+    expect(failure.projection?.status).toBe('user-speaking');
+    expect(staleRecovery.status).toBe('ignored');
+    expect(staleRecovery.projection).toEqual(failure.projection);
+    expect(currentCard(staleRecovery.projection!)?.cardId).toBe(cardId);
+  });
+
   it('drives a healthy meeting final through an internal request and later result', () => {
     const harness = makeProcessor(requestOpportunity);
     const started = harness.apply(sessionStarted());
