@@ -1,4 +1,5 @@
-export { createMeetingSession, createSyntheticModelAdapter } from './session.js';
+export { createMeetingSession } from './session.js';
+export { createSyntheticModelAdapter } from './content/drafts.js';
 export { MeetingSummarySchema, buildMeetingSummary } from './summary.js';
 export type { MeetingSummary } from './summary.js';
 export type {

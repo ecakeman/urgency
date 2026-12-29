@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { CONTRACT_FORMAT_VERSION, type LocalEvent } from '@urgency/contracts';
-import { createMeetingSession, type MeetingModelAdapter } from '@urgency/meeting-session';
+import { CONTRACT_FORMAT_VERSION, SourceSchema, type LocalEvent } from '@urgency/contracts';
+import { buildMeetingSummarySafely } from '../src/summary.js';
+import {
+  buildMeetingSummary,
+  createMeetingSession,
+  createSyntheticModelAdapter,
+  type MeetingModelAdapter,
+} from '@urgency/meeting-session';
 
 const sessionId = 'content-regression';
 const generation = 1;
@@ -78,6 +84,59 @@ function speech(
   };
 }
 
+function stableRecord(
+  eventId: string,
+  second: number,
+  text: string,
+  inputRoute: 'microphone' | 'systemAudio' = 'systemAudio',
+) {
+  const event = final(eventId, second, text, inputRoute, eventId) as Extract<
+    LocalEvent,
+    { type: 'asr.utterance.final' }
+  >;
+  const common = {
+    formatVersion: CONTRACT_FORMAT_VERSION,
+    sourceId: `source-${eventId}`,
+    sessionId,
+    sessionGeneration: generation,
+    text,
+    availability: 'available' as const,
+    fidelity: 'verbatim' as const,
+    authorizationStatus: 'authorized' as const,
+  };
+  const source =
+    inputRoute === 'microphone'
+      ? SourceSchema.parse({
+          ...common,
+          sourceKind: 'userUtterance',
+          locator: {
+            kind: 'userUtterance',
+            inputRoute,
+            taskId: event.taskId,
+            taskRotationGeneration: event.taskRotationGeneration,
+            utteranceId: event.utteranceId,
+            startMs: event.startMs,
+            endMs: event.endMs,
+          },
+          attribution: { kind: 'user', actorId: 'test-user' },
+        })
+      : SourceSchema.parse({
+          ...common,
+          sourceKind: 'meetingQuote',
+          locator: {
+            kind: 'meetingTranscript',
+            inputRoute,
+            taskId: event.taskId,
+            taskRotationGeneration: event.taskRotationGeneration,
+            utteranceId: event.utteranceId,
+            startMs: event.startMs,
+            endMs: event.endMs,
+          },
+          attribution: { kind: 'meetingParticipant', participantId: null },
+        });
+  return { event, source };
+}
+
 describe('meeting session content regressions', () => {
   it('requires a concrete request object and ignores reported questions or unrelated date changes', async () => {
     const session = createMeetingSession();
@@ -103,30 +162,367 @@ describe('meeting session content regressions', () => {
     expect(session.getNodeSnapshot().currentCard?.focus).toContain('培训的时间和地点');
   });
 
+  it('keeps background scheduling text quiet while treating an actual unresolved question as open', async () => {
+    const session = createMeetingSession();
+    await session.apply(started());
+    const background = await session.apply(
+      final('background-owner', 1, '负责人确认需要在周四前完成。'),
+    );
+    expect(background.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(
+      false,
+    );
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard).toBeNull();
+
+    const question = await session.apply(final('pause-question', 2, '是否暂停上线？'));
+    expect(question.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(true);
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard?.focus).toContain('暂停上线');
+  });
+
+  it('requires a concrete object before a dated pending action opens a new focus', async () => {
+    const session = createMeetingSession();
+    await session.apply(started());
+    const background = await session.apply(
+      final('generic-deadline', 1, '负责人确认需要在周四前完成。'),
+    );
+    expect(background.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(
+      false,
+    );
+    const genericOwner = await session.apply(
+      final('generic-release-owner', 2, '这次发布需要确认回滚负责人。'),
+    );
+    expect(genericOwner.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(
+      false,
+    );
+    const completed = await session.apply(
+      final('completed-deadline', 3, '当前发布的负责人已经确认，周四前完成现场同步。'),
+    );
+    expect(completed.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(
+      false,
+    );
+    await session.apply(final('specific-deadline', 4, '当前发布的负责人确认需要在周四前完成。'));
+    await session.waitForIdle();
+    const card = session.getNodeSnapshot().currentCard;
+    expect(card?.focus).toContain('发布的负责人');
+    expect(card?.naturalSupplement).toContain('周四前');
+    expect(card?.speakableExpression).toContain('周四前');
+  });
+
+  it('retains the threshold, action, and decision role in a conditional question', async () => {
+    const session = createMeetingSession();
+    await session.apply(started());
+    const result = await session.apply(
+      final('threshold-pause', 1, '错误率达到百分之二时是否暂停上线，请你确认门槛和决策人。'),
+    );
+    expect(result.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(true);
+    await session.waitForIdle();
+    const card = session.getNodeSnapshot().currentCard;
+    expect(card?.focus).toContain('错误率达到百分之二');
+    expect(card?.focus).toContain('暂停上线');
+    expect(card?.naturalSupplement).toContain('决策人');
+    expect(card?.speakableExpression).toContain('是否暂停上线');
+    expect(card?.naturalSupplement).not.toMatch(/若.*则暂停上线/u);
+  });
+
+  it('asks the requested budget limit and retains the unapproved quote and consequence', async () => {
+    const session = createMeetingSession();
+    await session.apply(started());
+    await session.apply(
+      final(
+        'budget-cap',
+        1,
+        '合成场景：新供应价还没有核准，若超过预算上限就需要改方案。你这边能确认预算上限吗？',
+      ),
+    );
+    await session.waitForIdle();
+    const card = session.getNodeSnapshot().currentCard;
+    expect(card?.focus).toContain('预算上限');
+    expect(card?.naturalSupplement).toContain('新供应价还没有核准');
+    expect(card?.naturalSupplement).toContain('超过预算上限');
+    expect(card?.speakableExpression).toContain('预算上限是多少');
+    expect(card?.speakableExpression).not.toContain('合成场景');
+  });
+
+  it('allows a valid opportunity with the same wording in a fresh session generation', async () => {
+    const session = createMeetingSession();
+    await session.apply(started());
+    const text = '请你确认回滚演练的负责人，可以吗？';
+    await session.apply(final('generation-one-focus', 1, text));
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard?.sessionGeneration).toBe(generation);
+
+    const generationTwo = 2;
+    await session.apply({
+      formatVersion: CONTRACT_FORMAT_VERSION,
+      sessionId,
+      sessionGeneration: generationTwo,
+      eventId: 'start-generation-two',
+      occurredAt: at(2),
+      type: 'session.started',
+      inputRoutes: [
+        { ...route('microphone'), sessionGeneration: generationTwo },
+        { ...route('systemAudio'), sessionGeneration: generationTwo },
+      ],
+    });
+    const next = await session.apply({
+      ...final('generation-two-focus', 3, text),
+      sessionGeneration: generationTwo,
+    });
+    expect(next.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(true);
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard?.sessionGeneration).toBe(generationTwo);
+    expect(session.getNodeSnapshot().history).toHaveLength(0);
+  });
+
+  it('prompts on a new generation concrete deadline and rejects a late old-generation final', async () => {
+    const session = createMeetingSession();
+    await session.apply(started());
+    const first = final('old-release-owner', 1, '这次发布需要确认回滚负责人。');
+    const firstResult = await session.apply(first);
+    expect(firstResult.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(
+      false,
+    );
+    await session.waitForIdle();
+    const oldCardId = session.getNodeSnapshot().currentCard?.cardId;
+    expect(oldCardId).toBeUndefined();
+
+    const generationTwo = 2;
+    await session.apply({
+      formatVersion: CONTRACT_FORMAT_VERSION,
+      sessionId,
+      sessionGeneration: generationTwo,
+      eventId: 'deadline-generation-two-start',
+      occurredAt: at(2),
+      type: 'session.started',
+      inputRoutes: [
+        { ...route('microphone'), sessionGeneration: generationTwo },
+        { ...route('systemAudio'), sessionGeneration: generationTwo },
+      ],
+    });
+    const current = await session.apply({
+      ...final('current-release-owner', 3, '当前发布的负责人确认需要在周四前完成。'),
+      sessionGeneration: generationTwo,
+    });
+    expect(current.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(true);
+    await session.waitForIdle();
+    const currentCard = session.getNodeSnapshot().currentCard;
+    expect(currentCard?.cardId).toBeDefined();
+    expect(currentCard?.naturalSupplement).toContain('周四前');
+
+    const late = await session.apply({
+      ...first,
+      eventId: 'late-old-generation-new-event-id',
+      occurredAt: at(4),
+    });
+    expect(late.status).toBe('ignored');
+    expect(late.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(false);
+    expect(late.trace).toContainEqual(
+      expect.objectContaining({ status: 'ignored', reason: 'staleSessionGeneration' }),
+    );
+    expect(session.getNodeSnapshot().currentCard).toEqual(currentCard);
+  });
+
+  it('deduplicates same-topic ASR task overlap but permits a later fact to replace the card', async () => {
+    const synthetic = createSyntheticModelAdapter();
+    let calls = 0;
+    let release: (() => void) | undefined;
+    const model: MeetingModelAdapter = {
+      generate: (context, feedback) => {
+        calls += 1;
+        return new Promise((resolve) => {
+          release = () => resolve(synthetic.generate(context, feedback));
+        });
+      },
+    };
+    const session = createMeetingSession({ model });
+    await session.apply(started());
+    const first = {
+      ...final('overlap-old', 1, '请你在周五前确认回滚演练的负责人和可用时段，可以吗？'),
+      taskId: 'system-old',
+      taskRotationGeneration: 3,
+    };
+    await session.apply(first);
+    await expect.poll(() => release, { timeout: 1500 }).toBeTypeOf('function');
+    const duplicate = {
+      ...final('overlap-new', 2, '请你在周五前确认回滚演练的负责人和可用时段 可以吗！'),
+      taskId: 'system-new',
+      taskRotationGeneration: 4,
+    };
+    const duplicateResult = await session.apply(duplicate);
+    expect(
+      duplicateResult.trace.some(({ eventType }) => eventType === 'generation.requested'),
+    ).toBe(false);
+    expect(session.getNodeSnapshot().stableFinals).toHaveLength(2);
+    release!();
+    await session.waitForIdle();
+    const firstCard = session.getNodeSnapshot().currentCard;
+    expect(calls).toBe(1);
+    expect(firstCard).not.toBeNull();
+    expect(session.getNodeSnapshot().history).toHaveLength(0);
+
+    release = undefined;
+    const newFact = await session.apply(
+      final('overlap-new-fact', 3, '请你确认回滚演练的负责人和可用时段，负责人已经确定为李雷。'),
+    );
+    expect(newFact.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(true);
+    await expect.poll(() => release, { timeout: 1500 }).toBeTypeOf('function');
+    release!();
+    await session.waitForIdle();
+    const updated = session.getNodeSnapshot();
+    expect(updated.currentCard?.cardId).not.toBe(firstCard?.cardId);
+    expect(updated.currentCard?.focus).toContain('可用时段');
+    expect(updated.currentCard?.naturalSupplement).toContain('负责人已经确定为李雷');
+    expect(updated.currentCard?.speakableExpression).not.toContain('谁负责回滚演练');
+    expect(updated.history).toHaveLength(1);
+    expect(updated.stableFinals).toHaveLength(3);
+  }, 15000);
+
+  it('does not append a duplicate continuation when the same user answer is repeated', async () => {
+    const synthetic = createSyntheticModelAdapter();
+    let continuationCalls = 0;
+    const model: MeetingModelAdapter = {
+      generate: (context, feedback) => {
+        if (context.request.requestKind === 'continuation') continuationCalls += 1;
+        return synthetic.generate(context, feedback);
+      },
+    };
+    const session = createMeetingSession({ model });
+    await session.apply(started());
+    await session.apply(final('continuation-topic', 1, '你能把培训的时间和地点发过来吗？'));
+    await session.waitForIdle();
+
+    const answer = '培训的时间已经定在周四，地点稍后补。';
+    await session.apply(speech('microphone.speechStarted', 'answer-start-1', 2, 'answer-1'));
+    await session.apply(final('answer-final-1', 3, answer, 'microphone', 'answer-1'));
+    await session.apply(speech('asr.segment.ended', 'answer-end-1', 4, 'answer-1'));
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard?.continuations).toHaveLength(1);
+    expect(continuationCalls).toBe(1);
+
+    await session.apply(speech('microphone.speechStarted', 'answer-start-2', 5, 'answer-2'));
+    await session.apply(final('answer-final-2', 6, answer, 'microphone', 'answer-2'));
+    const repeated = await session.apply(
+      speech('asr.segment.ended', 'answer-end-2', 7, 'answer-2'),
+    );
+    await session.waitForIdle();
+    expect(repeated.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(
+      false,
+    );
+    expect(session.getNodeSnapshot().currentCard?.continuations).toHaveLength(1);
+    expect(continuationCalls).toBe(1);
+    expect(session.getNodeSnapshot().stableFinals).toHaveLength(3);
+  });
+
+  it('contains subscriber and summary failures without delaying end', async () => {
+    const records = [stableRecord('safe-summary', 1, '已经确认培训时间为周四。')];
+    const summaryInput = { sessionId, sessionGeneration: generation, createdAt: at(1), records };
+    expect(buildMeetingSummarySafely(summaryInput)).not.toBeNull();
+    expect(
+      buildMeetingSummarySafely(summaryInput, () => {
+        throw new Error('summary failed');
+      }),
+    ).toBeNull();
+
+    const session = createMeetingSession();
+    session.subscribeNode(() => {
+      throw new Error('node observer failed');
+    });
+    session.subscribeRenderer(() => {
+      throw new Error('renderer observer failed');
+    });
+    session.subscribeResult(() => {
+      throw new Error('result observer failed');
+    });
+    await session.apply(started());
+    await session.apply(final('summary-failure-final', 1, '上周完成了另一项物料盘点。'));
+    await session.waitForIdle();
+    await expect(
+      session.apply({
+        formatVersion: CONTRACT_FORMAT_VERSION,
+        sessionId,
+        sessionGeneration: generation,
+        eventId: 'summary-failure-end',
+        occurredAt: at(2),
+        type: 'session.ended',
+        reason: 'user',
+      }),
+    ).resolves.toMatchObject({ status: 'applied' });
+    expect(session.getRendererState()?.status).toBe('ended');
+  });
+
+  it('keeps unresolved requests and future commitments out of confirmed decisions and retains conflict evidence', () => {
+    const records = [
+      stableRecord('asked-confirmation', 1, '请你确认负责人。'),
+      stableRecord('asked-pause', 2, '是否暂停上线？'),
+      stableRecord('future-user-promise', 3, '我会在周五前确认负责人。', 'microphone'),
+      stableRecord('actual-decision', 4, '上线日期已经确定为周五。'),
+      stableRecord('meeting-decision', 5, '会议决定暂停上线。'),
+      stableRecord('conflict-first', 6, '切换日期已经确定为三月十五日。'),
+      stableRecord('conflict-second', 7, '切换日期调整为三月十八日。'),
+    ];
+    const summary = buildMeetingSummary({
+      sessionId,
+      sessionGeneration: generation,
+      createdAt: at(7),
+      records,
+    });
+    const disposition = (part: string) =>
+      summary.decisions.find(({ text }) => text.includes(part))?.disposition;
+    expect(disposition('请你确认负责人')).toBe('unresolved');
+    expect(disposition('是否暂停上线')).toBe('unresolved');
+    expect(disposition('我会在周五前确认负责人')).toBe('proposed');
+    expect(disposition('上线日期已经确定为周五')).toBe('confirmed');
+    expect(disposition('会议决定暂停上线')).toBe('confirmed');
+    expect(disposition('切换日期已经确定为三月十五日')).toBe('unresolved');
+    expect(disposition('切换日期调整为三月十八日')).toBe('unresolved');
+    const commitment = summary.actionItems.find(({ text }) => text.includes('我会在周五前'));
+    expect(commitment?.sourceIds).toEqual(['source-future-user-promise']);
+    expect(commitment?.owner).toBe('test-user');
+  });
+
   it('keeps a same-topic conflict explicit instead of asserting the latest sentence as fact', async () => {
     const session = createMeetingSession();
     await session.apply(started());
-    await session.apply(final('conflict-a', 1, '测试环境将在三月十五日完成切换。'));
-    await session.apply(final('conflict-b', 2, '切换安排仍是三月十八日，三月十五日只是演练日期。'));
+    await session.apply(final('conflict-a', 1, '合成场景：测试环境将在三月十五日完成切换。'));
+    await session.apply(
+      final('conflict-b', 2, '合成场景：切换安排仍是三月十八日，三月十五日只是演练日期。'),
+    );
     await session.waitForIdle();
     const card = session.getNodeSnapshot().currentCard;
-    expect(card?.focus.startsWith('同一事项出现冲突')).toBe(true);
+    expect(card?.focus).toContain('不一致');
+    expect(card?.focus).toContain('三月十五日');
+    expect(card?.focus).toContain('三月十八日');
     expect(card?.focus).not.toBe('切换安排仍是三月十八日，三月十五日只是演练日期。');
+    expect(card?.naturalSupplement).toContain('三月十五日只是演练日期');
+    expect(card?.focus).not.toContain('合成场景');
   });
 
   it('uses the omitted concrete requirement in a continuation instead of a category label', async () => {
     const session = createMeetingSession();
     await session.apply(started());
-    await session.apply(final('meeting', 1, '上线日取决于回滚演练负责人和演练时段是否确定。'));
+    await session.apply(
+      final('meeting', 1, '合成场景：上线日取决于回滚演练负责人和演练时段是否确定。'),
+    );
     await session.waitForIdle();
     await session.apply(speech('microphone.speechStarted', 'speech-start', 2));
     await session.apply(
-      final('user-final', 3, '我会在周五前确认回滚演练负责人。', 'microphone', 'user-turn'),
+      final(
+        'user-final',
+        3,
+        '合成用户发言：我会在周五前确认回滚演练负责人。',
+        'microphone',
+        'user-turn',
+      ),
     );
     await session.apply(speech('asr.segment.ended', 'segment-ended', 4));
     await session.waitForIdle();
     const continuation = session.getNodeSnapshot().currentCard?.continuations[0];
     expect(continuation?.naturalSupplement).toContain('演练时段');
+    expect(continuation?.naturalSupplement).toContain('周五前确认回滚演练负责人');
+    expect(continuation?.speakableExpression).toContain('演练安排');
+    expect(continuation?.speakableExpression).not.toContain('回滚演练负责人');
+    expect(continuation?.naturalSupplement).not.toContain('合成');
     expect(continuation?.naturalSupplement).not.toContain('条件或门槛');
   });
 

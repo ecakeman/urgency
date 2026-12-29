@@ -14,7 +14,11 @@ import {
 } from '@urgency/contracts';
 import { z } from 'zod';
 import { createReplayProcessor, type MeetingReplayProcessor } from '@urgency/meeting-replay';
-import { buildMeetingSummary, type MeetingSummary } from './summary.js';
+import * as summaryBuilder from './summary.js';
+import type { MeetingSummary } from './summary.js';
+import { analyzeOpportunity, isSemanticDuplicate } from './content/analysis.js';
+import { createSyntheticModelAdapter } from './content/drafts.js';
+import { validateDraft } from './content/quality.js';
 import type {
   ContextEvidence,
   FinalEvent,
@@ -27,7 +31,6 @@ import type {
   ModelDraft,
   NodeSessionSnapshot,
   OpportunityAnalysis,
-  OpportunityInput,
   StableFinalRecord,
 } from './types.js';
 
@@ -44,34 +47,6 @@ const SourceIdsSchema = z
   .array(z.string().min(1))
   .min(1)
   .refine((sourceIds) => new Set(sourceIds).size === sourceIds.length);
-const NewFocusDraftSchema = z
-  .object({
-    kind: z.literal('newFocus'),
-    focus: z.string().trim().min(1).max(1200),
-    naturalSupplement: z.string().trim().min(1).max(2000),
-    speakableExpression: z.string().trim().min(1).max(2000),
-    sourceIds: SourceIdsSchema,
-  })
-  .strict();
-const ContinuationDraftSchema = z
-  .object({
-    kind: z.literal('continuation'),
-    naturalSupplement: z.string().trim().min(1).max(2000),
-    speakableExpression: z.string().trim().min(1).max(2000),
-    sourceIds: SourceIdsSchema,
-  })
-  .strict();
-const NoSupplementDraftSchema = z
-  .object({
-    kind: z.literal('noSupplement'),
-    reason: z.enum(['responseComplete', 'nothingHelpful']),
-  })
-  .strict();
-const ModelDraftSchema = z.discriminatedUnion('kind', [
-  NewFocusDraftSchema,
-  ContinuationDraftSchema,
-  NoSupplementDraftSchema,
-]);
 const AnalysisSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('none') }).strict(),
   z
@@ -234,227 +209,6 @@ function sourceFromFinal(event: FinalEvent, actorId: string): Source {
   });
 }
 
-function normalized(text: string): string {
-  return text.toLocaleLowerCase().replace(/[\p{P}\p{S}\s]/gu, '');
-}
-
-function isReportedQuestion(text: string): boolean {
-  return /(?:同事|有人|对方|她本人|他本人).{0,24}(?:问我|问了我|问我能否|问能否)|(?:我已经|我已|我刚刚).{0,24}(?:告诉|回答|回复)/u.test(
-    text,
-  );
-}
-
-function extractRequestObject(text: string): string | null {
-  if (isReportedQuestion(text)) return null;
-  const candidates = [
-    text.match(/请(?:你)?(.+?)(?:可以吗|好吗|对吗|吗|[？?。！!])?$/u)?.[1],
-    text.match(/你能(?:不能)?(.+?)(?:吗|[？?。！!])?$/u)?.[1],
-    text.match(/你这边(?:能)?(.+?)(?:吗|[？?。！!])?$/u)?.[1],
-    text.match(/(?:能否|能不能|可不可以)(.+?)(?:吗|[？?。！!])?$/u)?.[1],
-    text.match(/(?:请确认|请决定|需要你|由你确认)(.+?)(?:吗|[？?。！!])?$/u)?.[1],
-  ];
-  const candidate = candidates.find((value) => value !== undefined)?.trim();
-  if (candidate === undefined) return null;
-  const object = candidate
-    .replace(/^(?:(?:你|您)(?:这边)?|麻烦你?|请|先|再|把|将)+/u, '')
-    .replace(/^(?:再确认一下|确认一下|确认下|确认清楚|确认|决定|明确|说明|回复|处理|看一下)/u, '')
-    .replace(/(?:可以吗|好吗|对吗|请问|呢|吗|[？?。！!，,])+$/u, '')
-    .trim();
-  if (object.length < 4 || /^(?:确认|决定|说明|回复|处理|看一下)$/u.test(object)) return null;
-  return object;
-}
-
-function containsDirectAsk(text: string): boolean {
-  if (isReportedQuestion(text)) return false;
-  return (
-    /(?:请你|你这边|能否|能不能|可不可以|请确认|请决定|需要你|由你确认|你能)/u.test(text) &&
-    extractRequestObject(text) !== null
-  );
-}
-
-function hasRiskCondition(text: string): boolean {
-  return /(?:若|如果|一旦).{0,40}(?:就|则|需要|必须|暂停|改|风险)/u.test(text);
-}
-
-function hasDecisionBlocker(text: string): boolean {
-  return /(?:取决于|前提(?:是)?|需要确认|(?:尚未|还没有|未能).{0,30}(?:确认|明确|核准|对齐)|(?:需要|是否).{0,30}(?:确认|明确|决定|完成|对齐|暂停|改方案))/u.test(
-    text,
-  );
-}
-
-function hasConflictCorrection(text: string): boolean {
-  return /(?:仍是|改为|实际上|只是|并非|不再是|还没有|尚未|相反|而是)/u.test(text);
-}
-
-function valuesMentioned(text: string): string[] {
-  return (
-    text.match(
-      /(?:\d{1,4}月\d{1,2}日|\d+(?:\.\d+)?%|\d+(?:\.\d+)?|[一二三四五六七八九十百千万亿]+(?:万|千|百)?元|[一二三四五六七八九十]{1,3}月[一二三四五六七八九十]{1,3}日|下周[一二三四五六日天]|周[一二三四五六日天])/gu,
-    ) ?? []
-  );
-}
-
-const GENERIC_TOPIC_TOKENS = new Set([
-  '请你',
-  '确认',
-  '明确',
-  '需要',
-  '已经',
-  '完成',
-  '当前',
-  '目前',
-  '安排',
-  '日期',
-  '条件',
-  '事项',
-  '是否',
-  '还是',
-  '只是',
-  '没有',
-  '尚未',
-  '可以',
-  '前提',
-  '会议',
-]);
-
-function topicTokens(text: string): Set<string> {
-  const stripped = text
-    .replace(
-      /(?:\d{1,4}月\d{1,2}日|\d+(?:\.\d+)?%|\d+(?:\.\d+)?|[一二三四五六七八九十百千万亿]+(?:万|千|百)?元|[一二三四五六日天]{1,3}月|下周[一二三四五六日天]|周[一二三四五六日天])/gu,
-      ' ',
-    )
-    .replace(/[，。；：、！？?,.!：;\s]/gu, ' ');
-  const tokens = new Set<string>();
-  for (const segment of stripped.match(/[\p{Script=Han}A-Za-z]{2,}/gu) ?? []) {
-    const chars = Array.from(segment);
-    if (chars.length <= 8 && !GENERIC_TOPIC_TOKENS.has(segment)) tokens.add(segment);
-    for (let index = 0; index + 1 < chars.length; index += 1) {
-      const pair = chars.slice(index, index + 2).join('');
-      if (!GENERIC_TOPIC_TOKENS.has(pair)) tokens.add(pair);
-    }
-  }
-  return tokens;
-}
-
-function hasSharedTopic(left: string, right: string): boolean {
-  const rightTokens = topicTokens(right);
-  let overlap = 0;
-  for (const token of topicTokens(left)) {
-    if (rightTokens.has(token)) {
-      overlap += 1;
-      if (overlap >= 1) return true;
-    }
-  }
-  return false;
-}
-
-function findConflictEvidence(evidence: readonly ContextEvidence[]): ContextEvidence[] {
-  const meetings = evidence.filter((item) => item.sourceKind === 'meetingQuote');
-  const latest = meetings.at(-1);
-  if (latest === undefined) return [];
-  const latestValues = new Set(valuesMentioned(latest.textExcerpt));
-  for (let index = meetings.length - 2; index >= 0; index -= 1) {
-    const prior = meetings[index]!;
-    const priorValues = valuesMentioned(prior.textExcerpt);
-    const valuesDiffer =
-      priorValues.length > 0 &&
-      latestValues.size > 0 &&
-      priorValues.some((value) => !latestValues.has(value));
-    if (
-      hasSharedTopic(prior.textExcerpt, latest.textExcerpt) &&
-      (valuesDiffer || hasConflictCorrection(latest.textExcerpt))
-    ) {
-      return [prior, latest];
-    }
-  }
-  return [];
-}
-
-const requirementTerms = [
-  { label: '负责人', terms: ['负责人', '决策人', '责任人'] },
-  {
-    label: '时间或时段',
-    terms: [
-      '可用时段',
-      '验收窗口',
-      '时间窗口',
-      '交付日期',
-      '培训时间',
-      '窗口',
-      '时段',
-      '时间',
-      '日期',
-    ],
-  },
-  { label: '条件或门槛', terms: ['异常回退条件', '回退条件', '前提', '门槛', '阈值', '条件'] },
-  { label: '预算或费用', terms: ['预算上限', '租金', '预算', '费用', '金额'] },
-  { label: '地点', terms: ['地点', '会场', '地址'] },
-  { label: '验收', terms: ['通过标准', '验收标准', '验收结果', '测试'] },
-];
-
-function requirementPhrases(card: MeetingCardContext): { label: string; phrase: string }[] {
-  const focus =
-    card.focus.split(/(?:取决于|前提(?:是)?|需要确认|请你|请确认|能否|你能)/u).at(-1) ?? card.focus;
-  return requirementTerms.flatMap(({ label, terms }) => {
-    const term = terms.find((candidate) => focus.includes(candidate));
-    if (term === undefined) return [];
-    const termIndex = focus.indexOf(term);
-    const preceding = focus.slice(Math.max(0, termIndex - 8), termIndex);
-    const precedingNoun = preceding.replace(/^.*(?:和|及|与)/u, '');
-    const phrase =
-      (term === '窗口' || term === '时段' || term === '时间' || term === '日期') &&
-      /[\p{Script=Han}]/u.test(precedingNoun)
-        ? `${precedingNoun.replace(/^[^\p{Script=Han}]*/u, '').slice(-4)}${term}`
-        : term;
-    return [{ label, phrase }];
-  });
-}
-
-function missingContinuationTerms(card: MeetingCardContext, userText: string): string[] {
-  const normalizedUserText = normalized(userText);
-  return requirementPhrases(card)
-    .filter(({ phrase }) => !normalizedUserText.includes(normalized(phrase)))
-    .map(({ phrase }) => phrase);
-}
-
-function defaultOpportunityAnalyzer(input: OpportunityInput): OpportunityAnalysis {
-  if (input.trigger === 'user-turn-ended') {
-    if (input.currentCard === null) return { kind: 'none' };
-    const userText = input.evidence
-      .filter((item) => item.sourceKind === 'userUtterance')
-      .map((item) => item.textExcerpt)
-      .join(' ');
-    if (missingContinuationTerms(input.currentCard, userText).length === 0) {
-      return { kind: 'none' };
-    }
-    return {
-      kind: 'request',
-      classification: 'user-turn-ended',
-      sourceIds: input.evidence.map(({ sourceId }) => sourceId),
-    };
-  }
-  const conflictSources = findConflictEvidence(input.evidence);
-  if (conflictSources.length > 1) {
-    return {
-      kind: 'request',
-      classification: 'fact-conflict',
-      sourceIds: conflictSources.map(({ sourceId }) => sourceId),
-    };
-  }
-  const current = input.evidence.at(-1);
-  if (current === undefined || current.sourceKind !== 'meetingQuote') return { kind: 'none' };
-  if (containsDirectAsk(current.textExcerpt)) {
-    return { kind: 'request', classification: 'direct-request', sourceIds: [current.sourceId] };
-  }
-  if (hasRiskCondition(current.textExcerpt)) {
-    return { kind: 'request', classification: 'risk-condition', sourceIds: [current.sourceId] };
-  }
-  if (hasDecisionBlocker(current.textExcerpt)) {
-    return { kind: 'request', classification: 'risk-condition', sourceIds: [current.sourceId] };
-  }
-  return { kind: 'none' };
-}
-
 function requestContext(
   trigger: GenerationContext['trigger'],
   request: ModelRequest,
@@ -477,159 +231,6 @@ function requestContext(
   });
 }
 
-function issueList(
-  draft: unknown,
-  context: GenerationContext,
-): { parsed: ModelDraft | null; issues: string[] } {
-  const parsed = ModelDraftSchema.safeParse(draft);
-  if (!parsed.success)
-    return { parsed: null, issues: ['draft does not match the strict output contract'] };
-  const value = parsed.data as ModelDraft;
-  if (context.request.requestKind === 'newFocus' && value.kind !== 'newFocus') {
-    return { parsed: value, issues: ['new-focus request requires one new-focus card'] };
-  }
-  if (context.request.requestKind === 'continuation' && value.kind === 'newFocus') {
-    return { parsed: value, issues: ['continuation request cannot replace the current focus'] };
-  }
-  if (value.kind === 'noSupplement') return { parsed: value, issues: [] };
-  const allowedIds = new Set(context.request.sourceIds);
-  if (value.sourceIds.some((sourceId) => !allowedIds.has(sourceId))) {
-    return { parsed: value, issues: ['draft cites a source outside the frozen request snapshot'] };
-  }
-  const evidenceText = context.evidence
-    .filter((item) => value.sourceIds.includes(item.sourceId))
-    .map((item) => normalized(item.textExcerpt))
-    .join(' ');
-  const focus = value.kind === 'newFocus' ? normalized(value.focus) : '';
-  if (value.kind === 'newFocus' && focus.length > 0) {
-    const anchorLength = Math.min(4, focus.length);
-    const anchored = Array.from({
-      length: Math.max(0, evidenceText.length - anchorLength + 1),
-    }).some((_, index) => focus.includes(evidenceText.slice(index, index + anchorLength)));
-    if (!anchored)
-      return {
-        parsed: value,
-        issues: ['focus does not retain a concrete phrase from its cited evidence'],
-      };
-  }
-  if (value.kind === 'continuation') {
-    const citesUserTurn = value.sourceIds.some((sourceId) =>
-      context.evidence.some(
-        (item) => item.sourceId === sourceId && item.sourceKind === 'userUtterance',
-      ),
-    );
-    if (!citesUserTurn)
-      return { parsed: value, issues: ['continuation must cite the stable user turn'] };
-  }
-  const citedEvidence = context.evidence.filter((item) => value.sourceIds.includes(item.sourceId));
-  const citedEvidenceText = citedEvidence.map((item) => item.textExcerpt).join(' ');
-  const evidenceVerbatim = normalized(citedEvidenceText);
-  const draftText =
-    value.kind === 'newFocus'
-      ? `${value.focus} ${value.naturalSupplement} ${value.speakableExpression}`
-      : `${value.naturalSupplement} ${value.speakableExpression}`;
-  const unsupportedNumbers = valuesMentioned(draftText).filter(
-    (valueMentioned) => !valuesMentioned(citedEvidenceText).includes(valueMentioned),
-  );
-  if (unsupportedNumbers.length > 0) {
-    return {
-      parsed: value,
-      issues: ['draft introduces a number or date absent from its cited evidence'],
-    };
-  }
-  const unsupportedAssertion = draftText.match(
-    /[^。！？!?]{0,80}(?:确定为|已签字|已经签字|承诺|同意了|已经完成|完成交付|由[^。！？!?]{0,20}负责)[^。！？!?]{0,80}/u,
-  )?.[0];
-  if (
-    unsupportedAssertion !== undefined &&
-    !evidenceVerbatim.includes(normalized(unsupportedAssertion))
-  ) {
-    return {
-      parsed: value,
-      issues: ['draft makes an attribution, commitment, or concrete fact unsupported by evidence'],
-    };
-  }
-  return { parsed: value, issues: [] };
-}
-
-function syntheticNewFocus(
-  context: GenerationContext,
-  sourceIds: readonly string[],
-): Extract<ModelDraft, { kind: 'newFocus' }> {
-  const sourceSet = new Set(sourceIds);
-  const evidence = context.evidence.filter((item) => sourceSet.has(item.sourceId));
-  const latest = evidence.at(-1);
-  if (latest === undefined) throw new Error('missing meeting evidence');
-  const conflict = findConflictEvidence(evidence);
-  const cleaned = latest.textExcerpt.replace(/^合成场景[：:]\s*/u, '').trim();
-  if (conflict.length > 1) {
-    const earlier = conflict[0]!.textExcerpt.replace(/^合成场景[：:]\s*/u, '').trim();
-    return {
-      kind: 'newFocus',
-      focus: `同一事项出现冲突：“${earlier}”与“${cleaned}”的说法不一致。`,
-      naturalSupplement:
-        '当前无法确认哪一种说法代表已对齐的安排；先保留两条来源，再澄清它们各自适用的日期和含义。',
-      speakableExpression: '我听到两种说法，先请确认哪一项是当前安排，以及两个日期分别代表什么。',
-      sourceIds: conflict.map(({ sourceId }) => sourceId),
-    };
-  }
-  const requestedPart = extractRequestObject(cleaned);
-  const focusText =
-    requestedPart === null
-      ? `需要先澄清：${cleaned}`
-      : `需要对齐：${requestedPart.replace(/[？?。！!，,]+$/u, '').trim()}。`;
-  const focus = focusText.length <= 1200 ? focusText : `${focusText.slice(0, 1197)}…`;
-  if (requestedPart === null) {
-    return {
-      kind: 'newFocus',
-      focus,
-      naturalSupplement:
-        '这段内容给出了一个条件或风险，但没有足够信息把它写成确定结论；先澄清条件与下一步。',
-      speakableExpression: '我先把这个条件和对应的下一步确认清楚，再继续。',
-      sourceIds: [latest.sourceId],
-    };
-  }
-  return {
-    kind: 'newFocus',
-    focus,
-    naturalSupplement: `原话提出了“${requestedPart}”这一项待确认事项；先核对相关负责人、时间或其他约束是否已经对齐，再决定如何回应。`,
-    speakableExpression: `我先把“${requestedPart}”的具体安排对齐，再回复下一步。`,
-    sourceIds: [latest.sourceId],
-  };
-}
-
-function syntheticContinuation(
-  context: GenerationContext,
-  sourceIds: readonly string[],
-): ModelDraft {
-  const card = context.currentCard;
-  if (card === null) return { kind: 'noSupplement', reason: 'nothingHelpful' };
-  const userText = context.evidence
-    .filter((item) => item.sourceKind === 'userUtterance')
-    .map((item) => item.textExcerpt)
-    .join(' ');
-  const missing = missingContinuationTerms(card, userText);
-  if (missing.length === 0) return { kind: 'noSupplement', reason: 'responseComplete' };
-  return {
-    kind: 'continuation',
-    naturalSupplement: `你已经说明了本轮回应；还需要补充${missing.join('、')}相关信息，避免把未确认的部分当成结论。`,
-    speakableExpression: `我再补充确认一下：${missing.join('、')}具体是什么？明确后我们再确定下一步。`,
-    sourceIds: [...sourceIds],
-  };
-}
-
-/** A deterministic synthetic adapter for offline development; it is not a quality claim. */
-export function createSyntheticModelAdapter(): MeetingModelAdapter {
-  return {
-    generate(context) {
-      if (context.request.requestKind === 'newFocus') {
-        return syntheticNewFocus(context, context.request.sourceIds);
-      }
-      return syntheticContinuation(context, context.request.sourceIds);
-    },
-  };
-}
-
 function buildDraftGraph(model: MeetingModelAdapter, maxAttempts: number) {
   const graph = new StateGraph(DraftGraphState)
     .addNode('generateDraft', async (state) => ({
@@ -637,7 +238,7 @@ function buildDraftGraph(model: MeetingModelAdapter, maxAttempts: number) {
       attempts: state.attempts + 1,
     }))
     .addNode('quality', (state) => {
-      const checked = issueList(state.draft, state.context);
+      const checked = validateDraft(state.draft, state.context);
       return { issues: checked.issues, feedback: checked.issues };
     })
     .addEdge(START, 'generateDraft')
@@ -704,6 +305,9 @@ class MeetingSessionImpl implements MeetingSession {
     (result: Readonly<MeetingSessionApplyResult>) => void
   >();
   private readonly activeRequestIds = new Set<string>();
+  private summaryCache: MeetingSummary | null = null;
+  private summaryCacheKey: string | null = null;
+  private summaryCacheDirty = false;
 
   constructor(options: MeetingSessionOptions) {
     this.actorId = options.actorId ?? 'local-user';
@@ -718,7 +322,7 @@ class MeetingSessionImpl implements MeetingSession {
       throw new RangeError('Draft attempts must be between 1 and 5');
     }
     this.clock = options.clock ?? ((request) => request.createdAt);
-    this.opportunityAnalyzer = options.analyzeOpportunity ?? defaultOpportunityAnalyzer;
+    this.opportunityAnalyzer = options.analyzeOpportunity ?? analyzeOpportunity;
     this.graph = buildDraftGraph(
       {
         generate: (context, feedback) => {
@@ -751,13 +355,21 @@ class MeetingSessionImpl implements MeetingSession {
 
   subscribeRenderer(listener: (state: Readonly<RendererState> | null) => void): () => void {
     this.rendererListeners.add(listener);
-    listener(this.getRendererState());
+    try {
+      listener(this.getRendererState());
+    } catch {
+      // Observer failures cannot affect the single-writer session.
+    }
     return () => this.rendererListeners.delete(listener);
   }
 
   subscribeNode(listener: (snapshot: Readonly<NodeSessionSnapshot>) => void): () => void {
     this.nodeListeners.add(listener);
-    listener(this.createNodeSnapshot());
+    try {
+      listener(this.createNodeSnapshot());
+    } catch {
+      // Snapshot failures cannot affect the single-writer session.
+    }
     return () => this.nodeListeners.delete(listener);
   }
 
@@ -821,7 +433,10 @@ class MeetingSessionImpl implements MeetingSession {
     const source = sourceFromFinal(event, this.actorId);
     this.sources.set(source.sourceId, freeze(source));
     const existing = this.records.find((record) => record.source.sourceId === source.sourceId);
-    if (existing === undefined) this.records.push(freeze({ event: deepCopy(event), source }));
+    if (existing === undefined) {
+      this.records.push(freeze({ event: deepCopy(event), source }));
+      this.summaryCacheDirty = true;
+    }
     return source;
   }
 
@@ -832,6 +447,42 @@ class MeetingSessionImpl implements MeetingSession {
     projection: Readonly<RendererState>;
   }): { kind: 'none' } | { kind: 'request'; request: ModelRequest; requestEventId: string } {
     const currentCard = this.currentCard;
+    if (input.trigger === 'user-turn-ended' && currentCard !== null) {
+      const incomingUserText = input.sources
+        .filter((source) => source.sourceKind === 'userUtterance')
+        .map((source) => source.text)
+        .join(' ');
+      if (incomingUserText.length > 0) {
+        const pendingDuplicate = [...this.generationContexts.values()].some((context) => {
+          if (
+            context.trigger !== 'user-turn-ended' ||
+            context.request.cardId !== currentCard.cardId
+          ) {
+            return false;
+          }
+          const previousUserText = context.evidence
+            .filter((item) => item.sourceKind === 'userUtterance')
+            .map((item) => item.textExcerpt)
+            .join(' ');
+          return (
+            previousUserText.length > 0 && isSemanticDuplicate(previousUserText, incomingUserText)
+          );
+        });
+        const previousContinuation = currentCard.continuations.at(-1);
+        const previousUserText =
+          previousContinuation?.sourceIds
+            .map((sourceId) => this.sources.get(sourceId))
+            .filter((source) => source?.sourceKind === 'userUtterance')
+            .map((source) => source!.text)
+            .join(' ') ?? '';
+        if (
+          pendingDuplicate ||
+          (previousUserText.length > 0 && isSemanticDuplicate(previousUserText, incomingUserText))
+        ) {
+          return { kind: 'none' };
+        }
+      }
+    }
     const evidenceWindowRecords = evidenceWindow(
       this.records,
       this.maxContextEvents,
@@ -965,6 +616,9 @@ class MeetingSessionImpl implements MeetingSession {
       this.currentCard = null;
       this.history.splice(0, this.history.length);
       this.currentCards.clear();
+      this.summaryCache = null;
+      this.summaryCacheKey = null;
+      this.summaryCacheDirty = false;
     }
     if (event.type === 'generation.result') {
       this.applyResultCard(event, step.status);
@@ -978,6 +632,9 @@ class MeetingSessionImpl implements MeetingSession {
     });
     this.notify(result);
     if (!isInternal && step.request !== undefined) {
+      for (const requestId of this.generationContexts.keys()) {
+        if (requestId !== step.request.requestId) this.generationContexts.delete(requestId);
+      }
       this.activeRequestIds.clear();
       this.activeRequestIds.add(step.request.requestId);
       const context = this.generationContexts.get(step.request.requestId);
@@ -1018,7 +675,7 @@ class MeetingSessionImpl implements MeetingSession {
         issues: [],
       });
       if (!this.activeRequestIds.has(context.request.requestId)) return null;
-      const checked = issueList(result.draft, context);
+      const checked = validateDraft(result.draft, context);
       if (checked.parsed === null || checked.issues.length > 0) {
         return {
           kind: 'failed',
@@ -1128,15 +785,31 @@ class MeetingSessionImpl implements MeetingSession {
         ? this.currentCard
         : (this.currentCards.get(cardView.cardId) ?? this.currentCard);
     const identity = rendererState;
-    const summary: MeetingSummary | null =
-      identity !== null && this.records.length > 0
-        ? buildMeetingSummary({
-            sessionId: identity.sessionId,
-            sessionGeneration: identity.sessionGeneration,
-            createdAt: this.records.at(-1)!.event.occurredAt,
-            records: this.records,
-          })
+    const latest = this.records.at(-1);
+    const summaryKey =
+      identity !== null && latest !== undefined
+        ? `${identity.sessionId}:${identity.sessionGeneration}:${latest.source.sourceId}`
         : null;
+    if (summaryKey === null) {
+      this.summaryCache = null;
+      this.summaryCacheKey = null;
+      this.summaryCacheDirty = false;
+    } else if (this.summaryCacheDirty || this.summaryCacheKey !== summaryKey) {
+      try {
+        this.summaryCache = summaryBuilder.buildMeetingSummarySafely({
+          sessionId: identity!.sessionId,
+          sessionGeneration: identity!.sessionGeneration,
+          createdAt: latest!.event.occurredAt,
+          records: this.records,
+        });
+      } catch {
+        // Snapshot failures cannot block stop/end or expose a partial projection.
+        this.summaryCache = null;
+      }
+      this.summaryCacheKey = summaryKey;
+      this.summaryCacheDirty = false;
+    }
+    const summary = this.summaryCache;
     return freeze({
       rendererState,
       currentCard: currentCard === null ? null : deepCopy(currentCard),
@@ -1147,6 +820,12 @@ class MeetingSessionImpl implements MeetingSession {
   }
 
   private notify(result: Readonly<MeetingSessionApplyResult>): void {
+    if (
+      this.resultListeners.size === 0 &&
+      this.rendererListeners.size === 0 &&
+      this.nodeListeners.size === 0
+    )
+      return;
     for (const listener of this.resultListeners) {
       try {
         listener(result);
@@ -1154,20 +833,33 @@ class MeetingSessionImpl implements MeetingSession {
         // Observers cannot block the single-writer session.
       }
     }
-    const rendererState = this.getRendererState();
-    for (const listener of this.rendererListeners) {
+    if (this.rendererListeners.size > 0) {
+      let rendererState: Readonly<RendererState> | null = null;
       try {
-        listener(rendererState);
+        rendererState = this.getRendererState();
       } catch {
-        // Observers cannot block the single-writer session.
+        rendererState = null;
+      }
+      for (const listener of this.rendererListeners) {
+        try {
+          listener(rendererState);
+        } catch {
+          // Observers cannot block the single-writer session.
+        }
       }
     }
-    const snapshot = this.createNodeSnapshot();
-    for (const listener of this.nodeListeners) {
+    if (this.nodeListeners.size > 0) {
       try {
-        listener(snapshot);
+        const snapshot = this.createNodeSnapshot();
+        for (const listener of this.nodeListeners) {
+          try {
+            listener(snapshot);
+          } catch {
+            // Observers cannot block the single-writer session.
+          }
+        }
       } catch {
-        // Observers cannot block the single-writer session.
+        // Summary or copy failures cannot block stop/end or other projections.
       }
     }
   }
