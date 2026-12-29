@@ -86,9 +86,11 @@ export function extractRequestObject(text: string): string | null {
   if (candidate === undefined) return null;
   const object = candidate
     .replace(/^(?:(?:你|您)(?:这边)?|麻烦你?|请|先|再|把|将)+/u, '')
+    .replace(/^(?:告诉我|给我|提供给我|发给我)/u, '')
     .replace(/^在.{1,16}?(?:之前|前|之内|内)(?:完成|确认|决定|明确|落实|核准|提交)?/u, '')
     .replace(/^(?:再确认一下|确认一下|确认下|确认清楚|确认|决定|明确|说明|回复|处理|看一下)/u, '')
     .replace(/(?:可以吗|好吗|对吗|请问|呢|吗|[？?。！!，,])+$/u, '')
+    .replace(/(?:发过来|发来|发给我|提供给我|告诉我|给我|交给我|提供)$/u, '')
     .trim();
   return object.length < 4 || /^(?:确认|决定|说明|回复|处理|看一下)$/u.test(object) ? null : object;
 }
@@ -105,8 +107,12 @@ export function openRequestDetails(
     .split(/[，,。；;！？?]/u)
     .map((clause) => clause.trim())
     .filter((clause) => clause.length > 0);
-  const settled = clauses.filter((clause) =>
-    /(?:已(?:经)?(?:确定|确认|敲定|决定|提供|完成)|确定为|敲定为|已经定为|定为)/u.test(clause),
+  const settled = clauses.filter(
+    (clause) =>
+      !/(?:[?？]|是否|哪天|几号|什么时间|什么时候|什么地点|哪个|哪位)/u.test(clause) &&
+      /(?:已(?:经)?(?:确定|确认|敲定|决定|提供|完成|安排|排好|定好)|确定为|敲定为|已经定为|定为|(?:负责人|责任人|决策人|审批人|时段|时间|日期|窗口)(?:是|为|定在|安排在))/u.test(
+        clause,
+      ),
   );
   const related = (part: string, clause: string) => {
     const role = part.match(/负责人|责任人|决策人|决策者|审批人/u)?.[0];

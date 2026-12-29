@@ -119,6 +119,7 @@ export async function renderOfflineInputReport(
         evaluationStatus: 'not-run',
         inputEventCount: fixture.events.length,
         requestCount,
+        mainPromptCount: publishedCardCount,
         publishedCardCount,
         continuationCount,
         events: eventRows,

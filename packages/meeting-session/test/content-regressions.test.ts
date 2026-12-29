@@ -160,6 +160,10 @@ describe('meeting session content regressions', () => {
     await session.apply(final('concrete-request', 6, '你能把培训的时间和地点发过来吗？'));
     await session.waitForIdle();
     expect(session.getNodeSnapshot().currentCard?.focus).toContain('培训的时间和地点');
+    expect(session.getNodeSnapshot().currentCard?.focus).not.toContain('发过来');
+    expect(session.getNodeSnapshot().currentCard?.naturalSupplement).not.toBe(
+      session.getNodeSnapshot().currentCard?.speakableExpression,
+    );
   });
 
   it('keeps background scheduling text quiet while treating an actual unresolved question as open', async () => {
@@ -178,6 +182,52 @@ describe('meeting session content regressions', () => {
     expect(question.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(true);
     await session.waitForIdle();
     expect(session.getNodeSnapshot().currentCard?.focus).toContain('暂停上线');
+  });
+
+  it('does not mark question-shaped time requests as settled subitems', async () => {
+    const session = createMeetingSession();
+    await session.apply(started());
+    await session.apply(final('question-time', 1, '你能告诉我培训日期具体是哪天吗？'));
+    await session.waitForIdle();
+    const card = session.getNodeSnapshot().currentCard;
+    expect(card).not.toBeNull();
+    expect(card?.focus).toContain('培训日期');
+    expect(card?.focus).toContain('尚待明确');
+    expect(card?.focus).not.toContain('已确认');
+    expect(card?.speakableExpression).toContain('哪天');
+  });
+
+  it('keeps direct time questions open when their question word is the request object', async () => {
+    for (const [eventId, text, expected] of [
+      ['question-what-time', '你能告诉我培训日期具体是什么时候吗？', '培训日期'],
+      ['question-which-day', '请你确认培训安排具体是哪天？', '培训安排'],
+      ['question-place-time', '你能把培训的时间和地点发过来吗？', '培训的时间和地点'],
+    ] as const) {
+      const session = createMeetingSession();
+      await session.apply(started());
+      await session.apply(final(eventId, 1, text));
+      await session.waitForIdle();
+      const card = session.getNodeSnapshot().currentCard;
+      expect(card, text).not.toBeNull();
+      expect(card?.focus, text).toContain(expected);
+      expect(card?.focus, text).not.toContain('已确认');
+    }
+  });
+
+  it('keeps a supported conditional impact readable without turning it into a settled fact', async () => {
+    const session = createMeetingSession();
+    await session.apply(started());
+    await session.apply(
+      final(
+        'supplier-condition',
+        1,
+        '供应方可以按计划在下月十二日交付，前提是验收窗口和异常回退条件对齐。',
+      ),
+    );
+    await session.waitForIdle();
+    const card = session.getNodeSnapshot().currentCard;
+    expect(card?.naturalSupplement).toContain('供应方能否按计划');
+    expect(card?.naturalSupplement).not.toContain('这会影响供应方可以');
   });
 
   it('requires a concrete object before a dated pending action opens a new focus', async () => {
@@ -240,8 +290,84 @@ describe('meeting session content regressions', () => {
     expect(card?.focus).toContain('预算上限');
     expect(card?.naturalSupplement).toContain('新供应价还没有核准');
     expect(card?.naturalSupplement).toContain('超过预算上限');
-    expect(card?.speakableExpression).toContain('预算上限是多少');
+    expect(card?.speakableExpression).toContain('预算上限还得核对');
+    expect(card?.speakableExpression).toContain('先按超出预算上限时改方案的方式讨论');
     expect(card?.speakableExpression).not.toContain('合成场景');
+  });
+
+  it('turns a direct request into a user-facing alignment statement instead of asking it back', async () => {
+    const session = createMeetingSession();
+    await session.apply(started());
+    await session.apply(
+      final('direct-request-role-time', 1, '请你在周五前确认回滚演练的负责人和可用时段，可以吗？'),
+    );
+    await session.waitForIdle();
+    const card = session.getNodeSnapshot().currentCard;
+    expect(card?.speakableExpression).toContain('要在周五前确认');
+    expect(card?.speakableExpression).toContain('得先对齐');
+    expect(card?.speakableExpression).not.toMatch(/谁负责.*？/u);
+  });
+
+  it('accepts a grounded role paraphrase without carrying an unrelated date into the focus', async () => {
+    const model: MeetingModelAdapter = {
+      generate: (context) => ({
+        kind: 'newFocus' as const,
+        focus: '回滚演练时段尚待明确。',
+        naturalSupplement: '回滚演练的负责人是李雷。',
+        speakableExpression: '回滚演练由李雷负责，演练时段仍待确认。',
+        sourceIds: [context.request.sourceIds[0]!],
+      }),
+    };
+    const session = createMeetingSession({ model, maxDraftAttempts: 1 });
+    await session.apply(started());
+    await session.apply(
+      final(
+        'supported-role-unrelated-date',
+        1,
+        '李雷负责回滚演练。你能确认演练时段吗？培训安排在周四。',
+      ),
+    );
+    await session.waitForIdle();
+    const card = session.getNodeSnapshot().currentCard;
+    expect(card?.naturalSupplement).toContain('回滚演练的负责人是李雷');
+    expect(card?.speakableExpression).toContain('回滚演练由李雷负责');
+    expect(card?.focus).not.toContain('周四');
+  });
+
+  it('rejects a role paraphrase that expands the cited person to a second responsibility', async () => {
+    const model: MeetingModelAdapter = {
+      generate: (context) => ({
+        kind: 'newFocus' as const,
+        focus: '演练时段还要确认。',
+        naturalSupplement: '李雷负责回滚演练和上线切换。',
+        speakableExpression: '李雷负责回滚演练和上线切换，演练时段还要确认。',
+        sourceIds: [context.request.sourceIds[0]!],
+      }),
+    };
+    const session = createMeetingSession({ model, maxDraftAttempts: 1 });
+    await session.apply(started());
+    await session.apply(
+      final('unsupported-expanded-responsibility', 1, '李雷负责回滚演练。你能确认演练时段吗？'),
+    );
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard).toBeNull();
+  });
+
+  it('retains a deadline attached directly to an unresolved request', async () => {
+    const model: MeetingModelAdapter = {
+      generate: (context) => ({
+        kind: 'newFocus' as const,
+        focus: '回滚演练负责人尚待明确。',
+        naturalSupplement: '负责人还需要确认。',
+        speakableExpression: '谁负责回滚演练？',
+        sourceIds: [context.request.sourceIds[0]!],
+      }),
+    };
+    const session = createMeetingSession({ model, maxDraftAttempts: 1 });
+    await session.apply(started());
+    await session.apply(final('missing-request-deadline', 1, '请你在周五前确认回滚演练负责人。'));
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard).toBeNull();
   });
 
   it('allows a valid opportunity with the same wording in a fresh session generation', async () => {
@@ -567,6 +693,232 @@ describe('meeting session content regressions', () => {
     await session.waitForIdle();
     expect(session.getNodeSnapshot().currentCard).toBeNull();
     expect(session.getRendererState()?.view.kind).toBe('error');
+  });
+
+  it('rejects unsupported names, settled facts, and user promises even with valid source IDs', async () => {
+    const drafts: readonly MeetingModelAdapter[] = [
+      {
+        generate: (context) => ({
+          kind: 'newFocus' as const,
+          focus: '回滚演练由李雷负责。',
+          naturalSupplement: '周五前能确认的时段已经排好。',
+          speakableExpression: '回滚演练的负责人是李雷。',
+          sourceIds: [context.request.sourceIds[0]!],
+        }),
+      },
+      {
+        generate: (context) => ({
+          kind: 'newFocus' as const,
+          focus: '回滚演练的负责人和可用时段已确认。',
+          naturalSupplement: '你已答应在周五前负责回滚演练。',
+          speakableExpression: '我答应在周五前负责回滚演练。',
+          sourceIds: [context.request.sourceIds[0]!],
+        }),
+      },
+      {
+        generate: (context) => ({
+          kind: 'newFocus' as const,
+          focus: '李雷负责回滚演练。',
+          naturalSupplement: '负责人和可用时段还要核对。',
+          speakableExpression: '回滚演练负责人是李雷。',
+          sourceIds: [context.request.sourceIds[0]!],
+        }),
+      },
+      {
+        generate: (context) => ({
+          kind: 'newFocus' as const,
+          focus: '回滚演练负责人是李雷，哪天复盘？',
+          naturalSupplement: '可用时段还要核对。',
+          speakableExpression: '这项负责人是谁？',
+          sourceIds: [context.request.sourceIds[0]!],
+        }),
+      },
+      {
+        generate: (context) => ({
+          kind: 'newFocus' as const,
+          focus: '哪天复盘尚未决定而李雷负责演练。',
+          naturalSupplement: '用户已经答应在周五前负责回滚演练。',
+          speakableExpression: '回滚演练的负责人和时段还要核对。',
+          sourceIds: [context.request.sourceIds[0]!],
+        }),
+      },
+      {
+        generate: (context) => ({
+          kind: 'newFocus' as const,
+          focus: '李雷已被指定为回滚演练负责人。',
+          naturalSupplement: '负责人和可用时段还要核对。',
+          speakableExpression: '回滚演练的负责人和时段还要核对。',
+          sourceIds: [context.request.sourceIds[0]!],
+        }),
+      },
+    ];
+    for (const model of drafts) {
+      let calls = 0;
+      const counted: MeetingModelAdapter = {
+        generate: (context, feedback) => {
+          calls += 1;
+          return model.generate(context, feedback);
+        },
+      };
+      const session = createMeetingSession({ model: counted, maxDraftAttempts: 2 });
+      await session.apply(started());
+      await session.apply(
+        final(
+          `unsupported-claim-${drafts.indexOf(model)}`,
+          1,
+          '请你在周五前确认回滚演练的负责人和可用时段，可以吗？',
+        ),
+      );
+      await session.waitForIdle();
+      expect(calls).toBe(2);
+      expect(session.getNodeSnapshot().currentCard).toBeNull();
+      expect(session.getRendererState()?.view.kind).toBe('error');
+    }
+  });
+
+  it('rejects a draft that turns an open conditional question into a settled action', async () => {
+    const model: MeetingModelAdapter = {
+      generate: (context) => ({
+        kind: 'newFocus' as const,
+        focus: '错误率达到百分之二时暂停上线。',
+        naturalSupplement: '门槛和决策人还需要确认。',
+        speakableExpression: '达到百分之二时暂停上线。',
+        sourceIds: [context.request.sourceIds[0]!],
+      }),
+    };
+    const session = createMeetingSession({ model, maxDraftAttempts: 1 });
+    await session.apply(started());
+    await session.apply(
+      final(
+        'unsupported-conditional-action',
+        1,
+        '错误率达到百分之二时是否暂停上线，请你确认门槛和决策人。',
+      ),
+    );
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard).toBeNull();
+    expect(session.getRendererState()?.view.kind).toBe('error');
+  });
+
+  it('does not let an unresolved role hide a settled conditional consequence', async () => {
+    const model: MeetingModelAdapter = {
+      generate: (context) => ({
+        kind: 'newFocus' as const,
+        focus: '错误率达到百分之二时暂停上线的负责人尚待确认。',
+        naturalSupplement: '门槛和决策人还需要确认。',
+        speakableExpression: '错误率达到百分之二时暂停上线的负责人仍待确认。',
+        sourceIds: [context.request.sourceIds[0]!],
+      }),
+    };
+    const session = createMeetingSession({ model, maxDraftAttempts: 1 });
+    await session.apply(started());
+    await session.apply(
+      final(
+        'unresolved-role-cannot-hide-consequence',
+        1,
+        '错误率达到百分之二时是否暂停上线，请你确认门槛和决策人。',
+      ),
+    );
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard).toBeNull();
+  });
+
+  it('accepts question punctuation, equivalent threshold notation, and only the selected condition values', async () => {
+    const model: MeetingModelAdapter = {
+      generate: (context) => ({
+        kind: 'newFocus' as const,
+        focus: '错误率达到2%时暂停上线？',
+        naturalSupplement: '暂停上线的决策人尚未明确。',
+        speakableExpression: '达到百分之二时暂停上线还是继续观察？',
+        sourceIds: [context.request.sourceIds[0]!],
+      }),
+    };
+    const session = createMeetingSession({ model, maxDraftAttempts: 1 });
+    await session.apply(started());
+    await session.apply(
+      final(
+        'question-notation-and-second-condition',
+        1,
+        '错误率达到百分之二时是否暂停上线？若积压超过五百条，则通知值班组。',
+      ),
+    );
+    await session.waitForIdle();
+    const card = session.getNodeSnapshot().currentCard;
+    expect(card?.focus).toContain('达到2%');
+    expect(card?.speakableExpression).toContain('还是继续观察');
+    expect(card?.focus).not.toContain('五百');
+  });
+
+  it('rejects a settled conditional outcome when only an unrelated role remains open', async () => {
+    const model: MeetingModelAdapter = {
+      generate: (context) => ({
+        kind: 'newFocus' as const,
+        focus: '错误率达到百分之二时暂停上线的负责人尚待确认。',
+        naturalSupplement: '门槛和决策人还需要确认。',
+        speakableExpression: '错误率达到百分之二时暂停上线的负责人仍待确认。',
+        sourceIds: [context.request.sourceIds[0]!],
+      }),
+    };
+    const session = createMeetingSession({ model, maxDraftAttempts: 1 });
+    await session.apply(started());
+    await session.apply(
+      final(
+        'unsupported-conditional-role',
+        1,
+        '错误率达到百分之二时是否暂停上线，请你确认门槛和决策人。',
+      ),
+    );
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard).toBeNull();
+    expect(session.getRendererState()?.view.kind).toBe('error');
+  });
+
+  it('does not let a later independent question bless an unsupported fact claim', async () => {
+    const model: MeetingModelAdapter = {
+      generate: (context) => ({
+        kind: 'newFocus' as const,
+        focus: '回滚演练负责人是李雷而负责人是否安排复盘？',
+        naturalSupplement: '可用时段还要核对。',
+        speakableExpression: '回滚演练负责人由李雷负责，复盘安排仍待确认。',
+        sourceIds: [context.request.sourceIds[0]!],
+      }),
+    };
+    const session = createMeetingSession({ model, maxDraftAttempts: 1 });
+    await session.apply(started());
+    await session.apply(
+      final(
+        'unsupported-fact-next-to-question',
+        1,
+        '请你在周五前确认回滚演练的负责人和可用时段，可以吗？',
+      ),
+    );
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard).toBeNull();
+    expect(session.getRendererState()?.view.kind).toBe('error');
+  });
+
+  it('accepts a grounded role-and-time alignment statement without assigning the user a commitment', async () => {
+    let calls = 0;
+    const model: MeetingModelAdapter = {
+      generate: (context) => {
+        calls += 1;
+        return {
+          kind: 'newFocus' as const,
+          focus: '回滚演练的负责人和可用时段还要核对。',
+          naturalSupplement: '周五前需要确认负责人和可用时段。',
+          speakableExpression: '要在周五前确认，得先对齐谁负责回滚演练、哪个时段能安排。',
+          sourceIds: [context.request.sourceIds[0]!],
+        };
+      },
+    };
+    const session = createMeetingSession({ model, maxDraftAttempts: 1 });
+    await session.apply(started());
+    await session.apply(
+      final('grounded-alignment', 1, '请你在周五前确认回滚演练的负责人和可用时段，可以吗？'),
+    );
+    await session.waitForIdle();
+    expect(calls).toBe(1);
+    expect(session.getNodeSnapshot().currentCard?.speakableExpression).toContain('谁负责回滚演练');
   });
 
   it('does not ground a claim in a source the draft did not cite', async () => {

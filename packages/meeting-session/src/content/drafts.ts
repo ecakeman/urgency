@@ -36,50 +36,121 @@ function conditionSurface(condition: string): { text: string; unresolved: boolea
 
 function conditionSpeech(condition: string, consequence: string, hasDecisionRole: boolean): string {
   const surface = conditionSurface(condition);
+  const impact = clean(consequence).replace(/^(.+?)可以(?=[\p{Script=Han}])/u, '$1能否');
   const main = surface.unresolved
-    ? surface.text + '具体如何安排？这会影响' + consequence + '。'
+    ? surface.text + '具体如何安排？这会影响' + impact + '。'
     : '当' + surface.text + '时，是否' + consequence + '？';
   return main + (hasDecisionRole ? '这项决定由谁负责？' : '');
 }
 
-function requestQuestion(request: string): string {
-  const original = clean(request);
-  if (/^(?:是否|要不要|能否|可否|是不是)/u.test(original)) {
-    return /[？?]$/u.test(original) ? original : original + '？';
-  }
-  const value = clean(request)
-    .replace(/^(?:是否|能否|可否|请你|你能|你这边能|请确认|确认一下|确认|决定)/u, '')
-    .replace(/^(?:把|将|先|再)/u, '')
-    .replace(/^在.{1,12}?(?:前|内)(?:确认|决定|明确)/u, '')
-    .replace(/^(?:确认|决定|明确)(?:一下)?/u, '')
-    .trim();
-  const timeAndPlace = value.match(/^(.+?)(?:的)?时间和地点(?:发过来|发来|提供|告诉我)?$/u);
-  if (timeAndPlace !== null)
-    return timeAndPlace[1]!.replace(/的$/u, '') + '具体是什么时间、什么地点？';
-  const role = value.match(/^(.*?)(?:的)?(负责人|责任人|决策人|决策者|审批人)(?:和|及|与)?(.*)$/u);
+function missingConditionImpact(condition: string, consequence: string): string {
+  const impact = clean(consequence).replace(/^(.+?)可以(?=[\p{Script=Han}])/u, '$1能否');
+  return '尚需确认' + condition + '；' + impact + '取决于这些条件';
+}
+
+function alignmentItem(phrase: string): string {
+  const value = clean(phrase);
+  const role = value.match(/^(.*?)(?:的)?(?:负责人|责任人|决策人|决策者|审批人)$/u);
   if (role !== null) {
     const subject = role[1]!.replace(/的$/u, '').trim();
-    const tail = role[3]!.replace(/^(?:和|及|与)/u, '').trim();
-    const questions = [subject.length > 0 ? '谁负责' + subject + '？' : '这项工作由谁负责？'];
-    if (tail.length > 0) questions.push(questionForMissing(tail));
-    return questions.join('');
+    return subject.length > 0 ? '谁负责' + subject : '由谁负责';
   }
-  if (/(?:预算上限|费用上限|金额上限)/u.test(value)) {
-    return value + '是多少？';
+  if (/(?:可用)?时段$/u.test(value)) return '哪个时段能安排';
+  if (/(?:时间|日期|窗口)$/u.test(value)) return value + '定在什么时候';
+  if (/(?:地点|地址|会场)$/u.test(value)) return value + '安排在哪里';
+  return value;
+}
+
+function alignmentItems(request: string): string {
+  return request
+    .split(/(?:和|及|与)/u)
+    .map(alignmentItem)
+    .filter(Boolean)
+    .join('、');
+}
+
+function pendingBeforeClause(clause: string): string {
+  const value = clean(clean(clause).split(/(?:若|如果|一旦|当|前提是|取决于)/u)[0]!)
+    .replace(/还没有/u, '没')
+    .replace(/尚未/u, '没')
+    .replace(/未核准/u, '没核准')
+    .replace(/未确认/u, '没确认')
+    .replace(/未明确/u, '没明确');
+  return /(?:前|内)$/u.test(value) ? value : value + '前';
+}
+
+function timeQuestion(request: string): { subject: string; prompt: string } | null {
+  const question = clean(request).match(
+    /^(.*?)(?:具体)?(?:是|为|定在|安排在)?(什么时候|什么时间|哪天|几号|哪个时段|何时)$/u,
+  );
+  if (question !== null) {
+    const prompt =
+      question[2] === '哪天'
+        ? '具体是哪天？'
+        : question[2] === '几号'
+          ? '具体是几号？'
+          : question[2] === '哪个时段'
+            ? '可用时段是什么？'
+            : '具体是什么时候？';
+    return { subject: question[1]!.replace(/的$/u, ''), prompt };
   }
-  if (/(?:报价|费用|租金|金额|预算)/u.test(value) && /(?:范围|预算)/u.test(value)) {
-    return '当前报价是多少？预算范围是多少？';
+  return null;
+}
+
+function requestStatement(request: string, deadlineText: string): string {
+  const question = timeQuestion(request);
+  if (question !== null) return question.subject + question.prompt;
+  const aligned = alignmentItems(request);
+  if (deadlineText.length > 0) {
+    return '要在' + deadlineText + '确认，得先对齐' + (aligned || request) + '。';
   }
-  if (/(?:负责人|决策人|决策者|责任人|审批人)/u.test(value)) {
-    const subject = value.replace(/(?:负责人|决策人|决策者|责任人|审批人).*$/u, '');
-    if (/(?:时段|时间|日期|窗口)/u.test(value)) {
-      return (subject.length > 0 ? subject : '这项工作') + '由谁负责？可用时段是什么时候？';
-    }
-    return subject.length > 0 ? subject + '由谁负责或作决定？' : '这项工作由谁负责？';
-  }
-  if (/(?:时间|时段|日期|窗口)/u.test(value)) return value + '定在什么时候？';
-  if (/(?:地点|地址|会场)/u.test(value)) return value + '具体在哪里？';
-  return '请提供' + value + '。';
+  return (aligned || request) + '还要核对。';
+}
+
+function requestFocus(request: string): string {
+  const question = timeQuestion(request);
+  return question === null ? clean(request) + '尚待确定。' : question.subject + '尚待明确。';
+}
+
+function requestContext(request: string): string {
+  return timeQuestion(request) === null
+    ? '还需要补齐' + clean(request) + '的具体安排。'
+    : '目前还没有明确具体日期。';
+}
+
+function conditionDiscussionStatement(
+  request: string,
+  condition: { readonly condition: string; readonly consequence: string },
+  pending: readonly string[],
+): string {
+  const requestText = clean(request) + '还得核对';
+  const pendingText = pending[0] === undefined ? '' : pendingBeforeClause(pending[0]) + '，';
+  const conditionText = clean(condition.condition).replace(/^超过/u, '超出');
+  const pendingSummary = pending
+    .map((clause) =>
+      clean(clause)
+        .replace(/还没有核准/u, '没核准')
+        .replace(/尚未核准/u, '没核准')
+        .replace(/未核准/u, '没核准')
+        .replace(/还没有确认/u, '没确认')
+        .replace(/尚未确认/u, '没确认')
+        .replace(/未确认/u, '没确认'),
+    )
+    .filter((clause) => !/(?:若|如果|一旦|当|前提是|取决于)/u.test(clause));
+  const consequence = clean(condition.consequence)
+    .replace(/^需要/u, '')
+    .replace(/^必须/u, '')
+    .replace(/^要/u, '');
+  return (
+    requestText +
+    '，' +
+    (pendingSummary.length > 0 ? pendingSummary.join('；') + '，' : pendingText) +
+    '先按' +
+    conditionText +
+    '时' +
+    consequence +
+    '的方式讨论。'
+  );
 }
 
 function directRequestDraft(
@@ -135,7 +206,7 @@ function directRequestDraft(
                 normalized(clause).includes(normalized(condition.consequence)),
             )
           ? surface.unresolved
-            ? '尚需确认' + surface.text + '；这会影响' + condition.consequence
+            ? missingConditionImpact(surface.text, condition.consequence)
             : '若' + condition.condition + '，则' + condition.consequence
           : '',
       extraValues.length > 0 ? '明确时间或数值：' + extraValues.join('、') : '',
@@ -148,8 +219,7 @@ function directRequestDraft(
         '？' +
         (roleRequested ? '这项决定由谁负责？' : '')
       : isBudgetRequest
-        ? requestQuestion(remainingRequest || request) +
-          (/改方案/u.test(condition.consequence) ? '新报价若超过上限，改用什么方案？' : '')
+        ? conditionDiscussionStatement(remainingRequest || request, condition, pending)
         : conditionSpeech(
             condition.condition,
             condition.consequence,
@@ -163,11 +233,11 @@ function directRequestDraft(
       sourceIds: [sourceId],
     };
   }
-  const question = requestQuestion(pendingRequest);
+  const question = requestStatement(pendingRequest, deadlineText);
   const constrainedQuestion = deadlineText.length > 0 ? '完成期限是' + deadlineText : '';
   return {
     kind: 'newFocus',
-    focus: clean(pendingRequest) + '尚待确定。',
+    focus: requestFocus(pendingRequest),
     naturalSupplement:
       pending.length > 0
         ? [...requestDetails.settledFacts, constrainedQuestion, ...pending]
@@ -177,7 +247,7 @@ function directRequestDraft(
           ? [...requestDetails.settledFacts, constrainedQuestion].filter(Boolean).join('；') + '。'
           : requestDetails.settledFacts.length > 0
             ? requestDetails.settledFacts.join('；') + '。'
-            : '当前需要回应的是这项具体请求：' + clean(pendingRequest) + '。',
+            : requestContext(pendingRequest),
     speakableExpression: question,
     sourceIds: [sourceId],
   };
@@ -208,7 +278,7 @@ function conditionDraft(
           pair.question
             ? pair.consequence + '是否执行仍待决定'
             : surface.unresolved
-              ? '尚需确认' + surface.text + '；这会影响' + pair.consequence
+              ? missingConditionImpact(surface.text, pair.consequence)
               : '若' + pair.condition + '，则' + pair.consequence,
           ...context,
           values.filter(
