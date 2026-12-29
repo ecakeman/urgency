@@ -58,6 +58,7 @@ class FakeSocket implements AsrWebSocket {
   readyState = 0;
   bufferedAmount = 0;
   readonly sent: Array<string | Uint8Array> = [];
+  readonly closeReasons: string[] = [];
   onopen?: (event: WebSocketEvent) => void;
   onmessage?: (event: WebSocketEvent) => void;
   onerror?: (event: WebSocketEvent) => void;
@@ -73,6 +74,7 @@ class FakeSocket implements AsrWebSocket {
 
   close(code = 1000, reason = ''): void {
     this.readyState = 3;
+    this.closeReasons.push(reason);
     this.onclose?.({ code, reason });
   }
 
@@ -89,8 +91,8 @@ class FakeSocket implements AsrWebSocket {
     this.onmessage?.(new MessageEvent('message', { data }));
   }
 
-  fail(): void {
-    this.onerror?.({});
+  fail(event: unknown = {}): void {
+    this.onerror?.(event as WebSocketEvent);
   }
 
   drain(): void {
@@ -903,6 +905,146 @@ describe('realtime ASR adapter', () => {
       expect.objectContaining({
         code: 'provider_protocol',
         detail: 'task_finished_usage_missing',
+      }),
+    );
+  });
+
+  it('uses the newly supplied live lease instead of an expired shared lease on another route', () => {
+    const clock = new ManualClock();
+    const openedLeaseIds: string[] = [];
+    const session = new RealtimeAsrSession({
+      sessionId: 'session-1',
+      sessionGeneration: 7,
+      endpoint: 'wss://example.invalid/asr',
+      region: 'cn-beijing',
+      clock,
+      webSocketFactory: (options) => {
+        openedLeaseIds.push(options.leaseId);
+        return new FakeSocket();
+      },
+    });
+    const expired = { ...lease('asr31', 'expired-a'), expiresAt: '1970-01-01T00:01:31.000Z' };
+    session.startRoute('microphone', expired);
+    clock.advance(95_000);
+
+    session.startRoute('systemAudio', lease('asr31', 'valid-b'));
+
+    expect(openedLeaseIds).toEqual(['lease-expired-a', 'lease-valid-b', 'lease-valid-b']);
+  });
+
+  it('keeps factory and socket error text out of diagnostics, ready errors, and close reasons', async () => {
+    const diagnostics: unknown[] = [];
+    const factoryFailure = new RealtimeAsrSession({
+      sessionId: 'session-factory-error',
+      sessionGeneration: 7,
+      endpoint: 'wss://example.invalid/asr',
+      region: 'cn-beijing',
+      clock: new ManualClock(),
+      webSocketFactory: () => {
+        throw 'private factory exception text';
+      },
+      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+    });
+    const failedTask = factoryFailure.startRoute('microphone', lease('asr31', 'factory-fail'));
+    const readyOutcome = failedTask.ready.then(
+      () => 'ready',
+      (error: unknown) => (error instanceof Error ? error.message : String(error)),
+    );
+
+    await expect(readyOutcome).resolves.toBe('websocket_factory_failed');
+    expect(JSON.stringify(diagnostics)).not.toContain('private factory exception text');
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: 'socket_error', detail: 'websocket_factory_failed' }),
+    );
+
+    const sockets: FakeSocket[] = [];
+    const socketFailure = new RealtimeAsrSession({
+      sessionId: 'session-socket-error',
+      sessionGeneration: 7,
+      endpoint: 'wss://example.invalid/asr',
+      region: 'cn-beijing',
+      clock: new ManualClock(),
+      webSocketFactory: () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+    });
+    const socketTask = socketFailure.startRoute('microphone', lease('asr31', 'socket-fail'));
+    const socketReady = socketTask.ready.then(
+      () => 'ready',
+      (error: unknown) => (error instanceof Error ? error.message : String(error)),
+    );
+    sockets[0]!.open();
+    sockets[0]!.fail({ data: 'private websocket error payload' });
+
+    await expect(socketReady).resolves.toBe('websocket_error');
+    expect(JSON.stringify(diagnostics)).not.toContain('private websocket error payload');
+    expect(sockets[0]!.closeReasons).toEqual(['websocket_error']);
+  });
+
+  it('settles already-sent tasks after pause or emergency stop without publishing late results', async () => {
+    for (const stop of ['pause', 'emergencyStop'] as const) {
+      const { sockets, events, usage, session } = setup();
+      const task = session.startRoute('microphone', lease('asr31', stop));
+      sockets[0]!.open();
+      sockets[0]!.message(taskStarted(task.taskId));
+      session.sendFrame(frame('microphone'));
+      const frameCountBeforeStop = sockets[0]!.sent.filter(
+        (entry) => entry instanceof Uint8Array,
+      ).length;
+
+      session[stop]();
+      expect(JSON.parse(String(sockets[0]!.sent.at(-1))).header.action).toBe('finish-task');
+      session.sendFrame(frame('microphone'));
+      expect(sockets[0]!.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(
+        frameCountBeforeStop,
+      );
+
+      sockets[0]!.message(
+        result(task.taskId, {
+          sentence_id: 1,
+          begin_time: 0,
+          end_time: 1,
+          text: 'late private transcript',
+          sentence_end: true,
+        }),
+      );
+      sockets[0]!.message(taskFinished(task.taskId, { input_tokens: 2, output_tokens: 1 }));
+      sockets[0]!.message(taskFinished(task.taskId, { input_tokens: 2, output_tokens: 1 }));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(events).toEqual([]);
+      expect(usage).toHaveLength(1);
+      expect(usage[0]).toMatchObject({
+        taskId: task.taskId,
+        usage: { inputTokens: 2, outputTokens: 1 },
+      });
+      expect(session.activeTaskCount()).toBe(0);
+    }
+  });
+
+  it('bounds a stopped task settlement drain and releases its task slot on timeout', async () => {
+    const { clock, sockets, diagnostics, session } = setup();
+    const task = session.startRoute('microphone', lease('asr31', 'stop-timeout'));
+    const finished = task.finished.catch(() => undefined);
+    sockets[0]!.open();
+    sockets[0]!.message(taskStarted(task.taskId));
+    session.sendFrame(frame('microphone'));
+    session.pause();
+
+    expect(session.activeTaskCount()).toBe(1);
+    clock.advance(15_001);
+    await finished;
+    await Promise.resolve();
+
+    expect(session.activeTaskCount()).toBe(0);
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({
+        code: 'provider_protocol',
+        detail: 'task_finish_timeout',
       }),
     );
   });

@@ -93,17 +93,46 @@ export class RealtimeAsrSession {
       this.diagnose({ code: 'route_limit', inputRoute: route, detail: 'maximum_four_tasks' });
       throw new Error('maximum of four ASR tasks is active');
     }
-    if (!this.sharedCurrentLease) this.sharedCurrentLease = lease;
-    const currentLease = this.sharedCurrentLease;
+    const sharedLease = this.sharedCurrentLease;
+    const sharedLeaseExpiration = sharedLease ? leaseExpiry(sharedLease) : undefined;
+    let taskLease = lease;
+    let replaceExpiredSharedLease = false;
+    if (
+      sharedLease &&
+      sharedLeaseExpiration !== undefined &&
+      sharedLeaseExpiration > this.clock.now()
+    ) {
+      taskLease = sharedLease;
+    } else if (sharedLease) {
+      const oldLeaseStillInUse = [...this.routes.values()].some(
+        (routeState) =>
+          (routeState.current !== undefined && routeState.lease?.leaseId === sharedLease.leaseId) ||
+          (routeState.next !== undefined && routeState.nextLease?.leaseId === sharedLease.leaseId),
+      );
+      if (oldLeaseStillInUse && sharedLease.leaseId !== lease.leaseId) {
+        if (this.sharedNextLease && this.sharedNextLease.leaseId !== lease.leaseId) {
+          throw new Error('ASR routes must share one next lease');
+        }
+        this.sharedNextLease = lease;
+        replaceExpiredSharedLease = true;
+      } else {
+        this.sharedCurrentLease = lease;
+        this.sharedNextLease = undefined;
+      }
+    } else {
+      this.sharedCurrentLease = lease;
+    }
+    this.validateLease(route, taskLease);
     const generation =
       startOptions?.taskRotationGeneration ?? Math.max(1, state.rotationGeneration + 1);
-    const task = this.createTask(route, currentLease, generation);
+    const task = this.createTask(route, taskLease, generation);
     state.current = task;
-    state.lease = currentLease;
+    state.lease = taskLease;
     state.rotationGeneration = generation;
     this.watchCurrent(route, task);
     void task.ready.catch(() => undefined);
     task.start();
+    if (replaceExpiredSharedLease) this.startSharedNextRoutes();
     return task;
   }
 
@@ -483,17 +512,27 @@ export class RealtimeAsrSession {
   }
 
   private stopAll(reason: 'pause' | 'emergencyStop' | 'disconnect'): void {
+    const tasks = new Set<QwenStreamingTask>(this.draining);
     for (const state of this.routes.values()) {
       this.clearOverlap(state);
-      state.current?.stop(reason);
-      state.next?.stop(reason);
-      for (const task of this.draining) task.stop(reason);
+      if (state.current) tasks.add(state.current);
+      if (state.next) tasks.add(state.next);
       state.current = undefined;
       state.next = undefined;
       state.lease = undefined;
       state.nextLease = undefined;
     }
     this.draining.clear();
+    for (const task of tasks) {
+      task.stop(reason);
+      if (task.isSettlingOnly()) {
+        this.draining.add(task);
+        void task.finished.then(
+          () => this.draining.delete(task),
+          () => this.draining.delete(task),
+        );
+      }
+    }
     this.sharedCurrentLease = undefined;
     this.sharedNextLease = undefined;
     this.sharedRenewal = undefined;

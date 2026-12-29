@@ -93,12 +93,6 @@ function numberValue(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
-function safeDetail(value: unknown, fallback: string): string {
-  if (typeof value !== 'string') return fallback;
-  const compact = value.replace(/[\r\n\t]/gu, ' ').trim();
-  return compact.length > 96 ? compact.slice(0, 96) : compact || fallback;
-}
-
 function timestamp(now: number): string {
   return new Date(now).toISOString();
 }
@@ -157,6 +151,7 @@ export class QwenStreamingTask implements AsrTaskHandle {
   private finishing = false;
   private completed = false;
   private stopped = false;
+  private settlingOnly = false;
   private pendingSends = 0;
   private usageReported = false;
   private nextRevision = new Map<number, number>();
@@ -211,7 +206,7 @@ export class QwenStreamingTask implements AsrTaskHandle {
       });
       attach(this.socket, 'open', () => this.handleOpen());
       attach(this.socket, 'message', (event) => this.handleMessage(event));
-      attach(this.socket, 'error', (event) => this.handleError(event));
+      attach(this.socket, 'error', () => this.handleError());
       attach(this.socket, 'close', (event) => this.handleClose(event));
       const timeout = this.options.taskStartTimeoutMs ?? 10_000;
       this.startupTimeoutHandle = this.clock.setTimeout(() => {
@@ -220,8 +215,8 @@ export class QwenStreamingTask implements AsrTaskHandle {
         }
       }, timeout);
       if (this.socket.readyState === OPEN) this.handleOpen();
-    } catch (error) {
-      this.fail('socket_error', safeDetail(error, 'websocket_factory_failed'));
+    } catch {
+      this.fail('socket_error', 'websocket_factory_failed');
     }
   }
 
@@ -312,13 +307,24 @@ export class QwenStreamingTask implements AsrTaskHandle {
   }
 
   isTerminal(): boolean {
-    return this.completed || this.stopped;
+    return this.completed || (this.stopped && !this.settlingOnly);
+  }
+
+  isSettlingOnly(): boolean {
+    return this.settlingOnly && !this.completed;
   }
 
   stop(reason: 'pause' | 'emergencyStop' | 'disconnect' = 'disconnect'): void {
     if (this.stopped || this.completed) return;
     this.stopped = true;
     this.clearHeartbeat();
+    if (reason !== 'disconnect' && this.started) {
+      this.settlingOnly = true;
+      this.reportStatus(reason === 'pause' ? 'paused' : 'stopped');
+      if (!this.finishing) this.beginSettlementDrain();
+      return;
+    }
+    this.settlingOnly = false;
     this.clearTimeouts();
     if (!this.started) this.readyReject(new Error('ASR task stopped before task-started'));
     this.finishedResolve();
@@ -358,13 +364,16 @@ export class QwenStreamingTask implements AsrTaskHandle {
   }
 
   private handleMessage(event: unknown): void {
-    if (this.stopped || this.completed) return;
+    if (this.completed || (this.stopped && !this.settlingOnly)) return;
     const message = parseProviderMessage(event);
     if (!message || !message.header || message.header.task_id !== this.taskId) {
       this.diagnose('provider_protocol', 'message_task_identity_mismatch');
       return;
     }
     const eventName = message.header.event;
+    if (this.settlingOnly && eventName !== 'task-finished' && eventName !== 'task-failed') {
+      return;
+    }
     if (eventName === 'task-started') {
       this.started = true;
       if (this.startupTimeoutHandle !== undefined) {
@@ -449,15 +458,17 @@ export class QwenStreamingTask implements AsrTaskHandle {
 
   private handleFinished(message: ProviderMessage): void {
     if (this.completed) return;
+    const settlementOnly = this.settlingOnly;
     this.completed = true;
     this.finishing = false;
+    this.settlingOnly = false;
     this.clearHeartbeat();
     this.clearTimeouts();
     const usage = message.payload?.usage;
     if (!usage || !this.toUsageReport(usage)) {
       this.diagnose('provider_protocol', 'task_finished_usage_missing');
     }
-    this.reportStatus('finished');
+    if (!settlementOnly) this.reportStatus('finished');
     this.finishedResolve();
     try {
       this.socket?.close?.(1000, 'task-finished');
@@ -533,6 +544,24 @@ export class QwenStreamingTask implements AsrTaskHandle {
     }
   }
 
+  private beginSettlementDrain(): void {
+    this.finishing = true;
+    const timeout = this.options.finishTimeoutMs ?? 15_000;
+    this.finishTimeoutHandle = this.clock.setTimeout(() => {
+      if (this.finishing && !this.completed) {
+        this.fail('provider_protocol', 'task_finish_timeout');
+      }
+    }, timeout);
+    try {
+      this.sendJson({
+        header: { action: 'finish-task', task_id: this.taskId, streaming: 'duplex' },
+        payload: { input: {} },
+      });
+    } catch {
+      this.fail('task_send_failed', 'finish_task_send_failed');
+    }
+  }
+
   private emit(event: LocalEvent): void {
     try {
       this.options.onEvent?.(event);
@@ -574,8 +603,8 @@ export class QwenStreamingTask implements AsrTaskHandle {
     }
   }
 
-  private handleError(event: unknown): void {
-    this.diagnose('socket_error', safeDetail(eventData(event), 'websocket_error'));
+  private handleError(): void {
+    this.diagnose('socket_error', 'websocket_error');
     this.fail('socket_error', 'websocket_error');
   }
 
@@ -591,15 +620,17 @@ export class QwenStreamingTask implements AsrTaskHandle {
   }
 
   private fail(code: AsrDiagnostic['code'], detail: string): void {
-    if (this.stopped || this.completed) return;
+    if ((this.stopped && !this.settlingOnly) || this.completed) return;
+    const settlementOnly = this.settlingOnly;
     this.completed = true;
     this.finishing = false;
+    this.settlingOnly = false;
     this.clearHeartbeat();
     this.clearTimeouts();
     this.diagnose(code, detail);
     this.readyReject(new Error(detail));
     this.finishedReject(new Error(detail));
-    this.reportStatus('failed');
+    if (!settlementOnly) this.reportStatus('failed');
     try {
       this.socket?.close?.(1011, detail);
     } catch {
