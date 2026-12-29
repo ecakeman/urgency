@@ -5,6 +5,15 @@ dist/
 coverage/
 **/coverage/
 .turbo/
+.nuget/
+**/.nuget/
+**/.dotnet-cli-home/
+bin/
+**/bin/
+obj/
+**/obj/
+artifacts/
+**/artifacts/
 *.tsbuildinfo
 .env
 .env.*
