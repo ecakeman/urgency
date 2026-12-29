@@ -231,7 +231,10 @@ export class RealtimeAsrSession {
       return state?.current !== undefined && state.lease?.leaseId === currentLease.leaseId;
     });
     if (!activeRoute) {
-      this.sharedCurrentLease = undefined;
+      const preparingCurrentLease = [...this.routes.values()].some(
+        (state) => state.next !== undefined && state.nextLease?.leaseId === currentLease.leaseId,
+      );
+      if (!preparingCurrentLease) this.sharedCurrentLease = undefined;
       return;
     }
     const renewal: SharedRenewal = { leaseId: currentLease.leaseId };
@@ -348,8 +351,10 @@ export class RealtimeAsrSession {
       this.sharedRenewal &&
       ![...this.routes.values()].some(
         (routeState) =>
-          routeState.current !== undefined &&
-          routeState.lease?.leaseId === this.sharedRenewal?.leaseId,
+          (routeState.current !== undefined &&
+            routeState.lease?.leaseId === this.sharedRenewal?.leaseId) ||
+          (routeState.next !== undefined &&
+            routeState.nextLease?.leaseId === this.sharedRenewal?.leaseId),
       )
     ) {
       this.sharedRenewal = undefined;
@@ -517,7 +522,9 @@ export class RealtimeAsrSession {
     if (
       renewal &&
       ![...this.routes.values()].some(
-        (state) => state.current !== undefined && state.lease?.leaseId === renewal.leaseId,
+        (state) =>
+          (state.current !== undefined && state.lease?.leaseId === renewal.leaseId) ||
+          (state.next !== undefined && state.nextLease?.leaseId === renewal.leaseId),
       )
     ) {
       this.sharedRenewal = undefined;
@@ -525,7 +532,9 @@ export class RealtimeAsrSession {
     const currentLease = this.sharedCurrentLease;
     if (!currentLease) return;
     const oldLeaseIsActive = [...this.routes.values()].some(
-      (state) => state.current !== undefined && state.lease?.leaseId === currentLease.leaseId,
+      (state) =>
+        (state.current !== undefined && state.lease?.leaseId === currentLease.leaseId) ||
+        (state.next !== undefined && state.nextLease?.leaseId === currentLease.leaseId),
     );
     if (oldLeaseIsActive) return;
     const nextLease = this.sharedNextLease;
