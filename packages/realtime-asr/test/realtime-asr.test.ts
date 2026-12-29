@@ -1026,6 +1026,74 @@ describe('realtime ASR adapter', () => {
     }
   });
 
+  it('settles one route current, next, and draining tasks while the other route keeps streaming', async () => {
+    for (const afterOverlap of [false, true]) {
+      const { clock, sockets, usage, session } = setup();
+      const microphoneOld = session.startRoute('microphone', lease('asr31', 'route-shared'));
+      const systemAudio = session.startRoute('systemAudio', lease('asr31', 'route-shared'));
+      sockets[0]!.open();
+      sockets[0]!.message(taskStarted(microphoneOld.taskId));
+      sockets[1]!.open();
+      sockets[1]!.message(taskStarted(systemAudio.taskId));
+
+      const microphoneNext = session.rotateRoute('microphone', lease('asr31', 'route-next'));
+      sockets[2]!.open();
+      sockets[2]!.message(taskStarted(microphoneNext.taskId));
+      await Promise.resolve();
+      if (afterOverlap) {
+        clock.advance(30_000);
+        expect(JSON.parse(String(sockets[0]!.sent.at(-1))).header.action).toBe('finish-task');
+      }
+
+      session.stopRoute('microphone');
+      expect(JSON.parse(String(sockets[0]!.sent.at(-1))).header.action).toBe('finish-task');
+      expect(JSON.parse(String(sockets[2]!.sent.at(-1))).header.action).toBe('finish-task');
+      session.sendFrame(frame('microphone'));
+      session.sendFrame(frame('systemAudio'));
+      expect(sockets[1]!.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(1);
+
+      sockets[0]!.message(
+        taskFinished(microphoneOld.taskId, { input_tokens: 1, output_tokens: 2 }),
+      );
+      sockets[2]!.message(
+        taskFinished(microphoneNext.taskId, { input_tokens: 4, output_tokens: 5 }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(usage).toHaveLength(2);
+      expect(new Set((usage as Array<{ taskId: string }>).map((report) => report.taskId))).toEqual(
+        new Set([microphoneOld.taskId, microphoneNext.taskId]),
+      );
+      expect(session.activeTaskCount('microphone')).toBe(0);
+      expect(session.activeTaskCount('systemAudio')).toBe(1);
+      expect(systemAudio.finished).toBeInstanceOf(Promise);
+    }
+  });
+
+  it('allows a stopped route to restart before the old route task reports its final usage', async () => {
+    const { sockets, usage, session } = setup();
+    const oldTask = session.startRoute('microphone', lease('asr31', 'restart-old'));
+    sockets[0]!.open();
+    sockets[0]!.message(taskStarted(oldTask.taskId));
+    session.stopRoute('microphone');
+
+    const currentTask = session.startRoute('microphone', lease('asr31', 'restart-new'));
+    sockets[1]!.open();
+    sockets[1]!.message(taskStarted(currentTask.taskId));
+    sockets[0]!.message(taskFinished(oldTask.taskId, { input_tokens: 2, output_tokens: 1 }));
+    await Promise.resolve();
+
+    session.sendFrame(frame('microphone'));
+    expect(sockets[1]!.sent.filter((entry) => entry instanceof Uint8Array)).toHaveLength(1);
+    expect(usage).toHaveLength(1);
+    expect(usage[0]).toMatchObject({
+      taskId: oldTask.taskId,
+      usage: { inputTokens: 2, outputTokens: 1 },
+    });
+    expect(session.activeTaskCount('microphone')).toBe(1);
+  });
+
   it('bounds a stopped task settlement drain and releases its task slot on timeout', async () => {
     const { clock, sockets, diagnostics, session } = setup();
     const task = session.startRoute('microphone', lease('asr31', 'stop-timeout'));

@@ -349,6 +349,42 @@ export class RealtimeAsrSession {
     this.stopAll('pause');
   }
 
+  /** Stop one input route intentionally while preserving its final task usage. */
+  stopRoute(route: InputRoute): void {
+    this.assertRoute(route);
+    if (this.stopped) return;
+    const state = this.routes.get(route);
+    if (!state) return;
+
+    const tasks = new Set<QwenStreamingTask>([
+      ...this.draining,
+      ...(state.current ? [state.current] : []),
+      ...(state.next ? [state.next] : []),
+    ]);
+    this.clearOverlap(state);
+    state.current = undefined;
+    state.next = undefined;
+    state.lease = undefined;
+    state.nextLease = undefined;
+
+    for (const task of tasks) {
+      if (task.inputRoute !== route) continue;
+      task.stop('pause');
+      if (task.isSettlingOnly()) {
+        this.draining.add(task);
+        void task.finished.then(
+          () => this.draining.delete(task),
+          () => this.draining.delete(task),
+        );
+      } else {
+        this.draining.delete(task);
+      }
+    }
+
+    this.reconcileSharedLeases();
+    this.clearUnusedSharedNextLease();
+  }
+
   resume(): void {
     if (this.stopped) return;
     this.paused = false;
