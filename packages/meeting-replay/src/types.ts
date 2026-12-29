@@ -53,6 +53,8 @@ export type ReplayProcessorOptions = {
 export interface MeetingReplayProcessor {
   apply(input: unknown): ReplayStep;
   getProjection(): Readonly<RendererState> | null;
+  /** Retire only the exact pending requests named by the Node session. */
+  cancelPendingRequests(requests: readonly ModelRequest[]): void;
 }
 
 export type ApplyResult = {

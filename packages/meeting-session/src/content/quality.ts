@@ -9,7 +9,7 @@ import {
   rolesMentioned,
   valuesMentioned,
 } from './analysis.js';
-import type { GenerationContext, ModelDraft } from '../types.js';
+import type { ContextEvidence, GenerationContext, ModelDraft } from '../types.js';
 
 const SourceIdsSchema = z
   .array(z.string().min(1))
@@ -397,6 +397,35 @@ function unsupportedGroundingClaim(
   return null;
 }
 
+function unsupportedSpeakerAttribution(
+  outputText: string,
+  citedEvidence: readonly ContextEvidence[],
+): string | null {
+  const match = outputText.match(
+    /(?:[\p{Script=Han}]{2,4}|[A-Za-z][A-Za-z0-9_-]{1,31})(?:刚才|此前|之前|曾经)?(?:说|表示|提到|说明|指出|认为|承诺)/u,
+  );
+  const report = match?.[0];
+  if (report === undefined) return null;
+  const anonymousMeetingQuote = citedEvidence.some(
+    (item) =>
+      item.sourceKind === 'meetingQuote' &&
+      item.attribution.kind === 'meetingParticipant' &&
+      item.attribution.participantId === null,
+  );
+  if (!anonymousMeetingQuote) return null;
+  const speaker = report
+    .replace(/(?:刚才|此前|之前|曾经)(?=说|表示|提到|说明|指出|认为|承诺)/u, '')
+    .replace(/(?:说|表示|提到|说明|指出|认为|承诺)$/u, '');
+  if (/^(?:我|你|他|她|有人|同事|对方|某人|他人|会议|刚才|此前|之前)$/u.test(speaker)) {
+    return null;
+  }
+  const reportKey = normalized(report);
+  const explicitlyTagged = citedEvidence.some((item) =>
+    normalized(item.textExcerpt).includes(reportKey),
+  );
+  return explicitlyTagged ? null : report;
+}
+
 export function validateDraft(
   draft: unknown,
   context: GenerationContext,
@@ -542,6 +571,10 @@ export function validateDraft(
       'draft makes an attribution, commitment, or settled fact unsupported by cited speaker evidence',
       value,
     );
+  }
+  const unsupportedSpeaker = unsupportedSpeakerAttribution(outputText, citedEvidence);
+  if (unsupportedSpeaker !== null) {
+    return issue('draft assigns anonymous meeting speech to an unsupported named speaker', value);
   }
   const unsupportedAssertion = outputText.match(
     /[^。！？!?]{0,80}(?:确定为|已签字|已经签字|承诺|同意了|已经完成|完成交付|由[^。！？!?]{1,20}负责(?:安排|执行|交付|完成))[^。！？!?]{0,80}/u,

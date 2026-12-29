@@ -16,7 +16,7 @@ import { z } from 'zod';
 import { createReplayProcessor, type MeetingReplayProcessor } from '@urgency/meeting-replay';
 import * as summaryBuilder from './summary.js';
 import type { MeetingSummary } from './summary.js';
-import { analyzeOpportunity, isSemanticDuplicate } from './content/analysis.js';
+import { analyzeOpportunity, isSemanticDuplicate, isTopicTransfer } from './content/analysis.js';
 import { createSyntheticModelAdapter } from './content/drafts.js';
 import { validateDraft } from './content/quality.js';
 import type {
@@ -155,6 +155,7 @@ function evidenceWindow(
     result.unshift({
       sourceId: source.sourceId,
       sourceKind: source.sourceKind,
+      attribution: deepCopy(source.attribution),
       textExcerpt,
       locator: deepCopy(source.locator),
     });
@@ -305,6 +306,7 @@ class MeetingSessionImpl implements MeetingSession {
     (result: Readonly<MeetingSessionApplyResult>) => void
   >();
   private readonly activeRequestIds = new Set<string>();
+  private nextFocusGeneration = -1;
   private summaryCache: MeetingSummary | null = null;
   private summaryCacheKey: string | null = null;
   private summaryCacheDirty = false;
@@ -397,9 +399,21 @@ class MeetingSessionImpl implements MeetingSession {
     return result;
   }
 
-  private cancelActiveRequestsForEvent(event: LocalEvent): void {
+  private cancelActiveRequestsForEvent(event: LocalEvent, preserveRequestId?: string): void {
     if (event.type === 'generation.result') {
       this.activeRequestIds.delete(event.result.request.requestId);
+      return;
+    }
+    if (
+      (event.type === 'asr.utterance.partial' || event.type === 'asr.utterance.final') &&
+      event.inputRoute === 'microphone'
+    ) {
+      for (const requestId of this.activeRequestIds) {
+        if (requestId !== preserveRequestId) this.activeRequestIds.delete(requestId);
+      }
+      for (const requestId of this.generationContexts.keys()) {
+        if (requestId !== preserveRequestId) this.generationContexts.delete(requestId);
+      }
       return;
     }
     if (
@@ -447,6 +461,12 @@ class MeetingSessionImpl implements MeetingSession {
     projection: Readonly<RendererState>;
   }): { kind: 'none' } | { kind: 'request'; request: ModelRequest; requestEventId: string } {
     const currentCard = this.currentCard;
+    if (input.trigger === 'meeting-final' && currentCard !== null) {
+      const transfer = input.sources
+        .filter((source) => source.sourceKind === 'meetingQuote')
+        .some((source) => isTopicTransfer(source.text));
+      if (transfer) this.retirePendingGenerations();
+    }
     if (input.trigger === 'user-turn-ended' && currentCard !== null) {
       const incomingUserText = input.sources
         .filter((source) => source.sourceKind === 'userUtterance')
@@ -497,6 +517,13 @@ class MeetingSessionImpl implements MeetingSession {
           )
         : evidenceWindowRecords;
     const cardContext = toCardContext(currentCard);
+    const priorUserText =
+      input.trigger === 'user-turn-ended' && currentCard !== null
+        ? currentCard.sources
+            .filter((source) => source.sourceKind === 'userUtterance')
+            .map((source) => source.text)
+            .join(' ')
+        : '';
     let analysis: OpportunityAnalysis;
     try {
       analysis = AnalysisSchema.parse(
@@ -504,6 +531,7 @@ class MeetingSessionImpl implements MeetingSession {
           trigger: input.trigger,
           evidence,
           currentCard: cardContext,
+          priorUserText,
         }),
       );
     } catch {
@@ -526,15 +554,26 @@ class MeetingSessionImpl implements MeetingSession {
     if (sourceIds.length === 0 || sourceIds.some((sourceId) => !this.sources.has(sourceId))) {
       return { kind: 'none' };
     }
-    const latestFinal = input.finals.at(-1);
+    const latestFinal = input.finals.reduce<FinalEvent | undefined>(
+      (latest, candidate) =>
+        latest === undefined || Date.parse(candidate.occurredAt) >= Date.parse(latest.occurredAt)
+          ? candidate
+          : latest,
+      undefined,
+    );
     if (latestFinal === undefined) return { kind: 'none' };
     const focusGeneration =
       input.trigger === 'user-turn-ended' && currentCard !== null
         ? currentCard.focusGeneration
-        : Math.max(
-            currentCard?.focusGeneration ?? -1,
-            ...input.projection.history.map((card) => card.focusGeneration),
-          ) + 1;
+        : (() => {
+            this.nextFocusGeneration =
+              Math.max(
+                this.nextFocusGeneration,
+                currentCard?.focusGeneration ?? -1,
+                ...input.projection.history.map((card) => card.focusGeneration),
+              ) + 1;
+            return this.nextFocusGeneration;
+          })();
     const kind = input.trigger === 'user-turn-ended' ? 'continuation' : 'newFocus';
     const cardId =
       kind === 'continuation' && currentCard !== null
@@ -591,6 +630,16 @@ class MeetingSessionImpl implements MeetingSession {
     };
   }
 
+  private retirePendingGenerations(): void {
+    const requests = [...this.generationContexts.values()].map((context) => context.request);
+    if (requests.length === 0) return;
+    this.processor.cancelPendingRequests(requests);
+    for (const request of requests) {
+      this.activeRequestIds.delete(request.requestId);
+      this.generationContexts.delete(request.requestId);
+    }
+  }
+
   private async applyInOrder(
     input: LocalEvent,
     isInternal: boolean,
@@ -608,7 +657,9 @@ class MeetingSessionImpl implements MeetingSession {
       return result;
     }
     const event = parsed.data;
-    if (step.status === 'applied') this.cancelActiveRequestsForEvent(event);
+    if (step.status === 'applied') {
+      this.cancelActiveRequestsForEvent(event, step.request?.requestId);
+    }
     if (event.type === 'session.started' && step.status === 'applied') {
       this.records.splice(0, this.records.length);
       this.sources.clear();
@@ -616,6 +667,7 @@ class MeetingSessionImpl implements MeetingSession {
       this.currentCard = null;
       this.history.splice(0, this.history.length);
       this.currentCards.clear();
+      this.nextFocusGeneration = -1;
       this.summaryCache = null;
       this.summaryCacheKey = null;
       this.summaryCacheDirty = false;
@@ -752,6 +804,7 @@ class MeetingSessionImpl implements MeetingSession {
     if (outcome.kind === 'newFocus') {
       addCardToHistory(this.history, this.currentCard);
       const card = freeze(deepCopy(ResponseCardSchema.parse(outcome.card)));
+      this.nextFocusGeneration = Math.max(this.nextFocusGeneration, card.focusGeneration);
       this.currentCards.set(card.cardId, card as ResponseCard);
       this.currentCard = card as ResponseCard;
       return;

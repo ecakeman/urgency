@@ -1,4 +1,4 @@
-import { LocalEventSchema } from '@urgency/contracts';
+import { LocalEventSchema, type ModelRequest } from '@urgency/contracts';
 import { asRecord, eventIdentityKey, stableStringify } from './helpers.js';
 import { RequestTransitions } from './request-transitions.js';
 import { ReplayRuntime } from './runtime.js';
@@ -27,6 +27,10 @@ export class ReplayProcessor implements MeetingReplayProcessor {
 
   getProjection() {
     return this.runtime.getProjection();
+  }
+
+  cancelPendingRequests(requests: readonly ModelRequest[]): void {
+    this.runtime.cancelPendingRequests(requests);
   }
 
   apply(input: unknown): ReplayStep {

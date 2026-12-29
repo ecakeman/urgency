@@ -62,6 +62,10 @@ const CONDITIONAL_OR_FUTURE =
   /(?:如果|若|一旦|取决于|前提(?:是|在于)?|我(?:们)?会|我(?:们)?将|计划|准备|打算|预计|拟定|考虑|建议|可以先|之后再|届时)/u;
 const EXPLICITLY_COMPLETED =
   /(?:已(?:经)?决定|决定了|正式决定|(?:会议|会上|双方|团队|项目组|管理层|委员会|公司|负责人|我(?:们)?)决定|已(?:经)?确认|确认了|已敲定|敲定了|已(?:经)?通过|通过了|已(?:经)?批准|批准了|确定为|定为)/u;
+const REPORTED_SPEECH =
+  /(?:据说|听说|转述|有人(?:刚才)?(?:说|表示|提到|确认|说明|指出)|(?:同事|对方|某人|他人|他|她).{0,12}(?:说|表示|提到|确认|说明|指出|认为))/u;
+const NEGATED_COMMITMENT =
+  /(?:不会|不(?:会|将|负责|确认|提交|安排|提供|完成)|没有答应|没答应|未答应|没有承诺|未承诺|拒绝|不打算|不准备)/u;
 
 function decisionDisposition(
   text: string,
@@ -69,6 +73,7 @@ function decisionDisposition(
 ): 'confirmed' | 'proposed' | 'unresolved' | null {
   if (conflict) return 'unresolved';
   if (!DECISION_CUES.test(text)) return null;
+  if (REPORTED_SPEECH.test(text)) return 'unresolved';
   if (OPEN_OR_QUESTION.test(text)) return 'unresolved';
   if (CONDITIONAL_OR_FUTURE.test(text)) return 'proposed';
   if (EXPLICITLY_COMPLETED.test(text)) return 'confirmed';
@@ -77,13 +82,17 @@ function decisionDisposition(
 }
 
 function isActionItem(text: string): boolean {
-  return /(?:待办|我(?:们)?会|我(?:们)?将|我承诺|我负责(?:安排|跟进|完成|提供|确认|提交|复核|处理|交付)|由.{1,16}负责.{0,16}(?:安排|跟进|完成|提供|确认|提交|复核|处理|交付)|跟进.{0,12}(?:完成|提供|确认|提交|复核)|安排.{0,12}(?:完成|提供|确认|提交|复核)|需要.{0,12}(?:完成|提供|确认|提交|复核)|请(?:你|您)?(?:完成|提供|确认|提交|复核))/u.test(
-    text,
+  return (
+    !NEGATED_COMMITMENT.test(text) &&
+    /(?:待办|我(?:们)?会|我(?:们)?将|我承诺|我负责(?:安排|跟进|完成|提供|确认|提交|复核|处理|交付)|由.{1,16}负责.{0,16}(?:安排|跟进|完成|提供|确认|提交|复核|处理|交付)|跟进.{0,12}(?:完成|提供|确认|提交|复核)|安排.{0,12}(?:完成|提供|确认|提交|复核)|需要.{0,12}(?:完成|提供|确认|提交|复核)|请(?:你|您)?(?:完成|提供|确认|提交|复核))/u.test(
+      text,
+    )
   );
 }
 
 function isUserCommitment(text: string): boolean {
   return (
+    !NEGATED_COMMITMENT.test(text) &&
     /(?:我(?:们)?会|我(?:们)?将|我承诺|我负责|由我负责)/u.test(text) &&
     /(?:完成|提供|确认|提交|复核|跟进|安排|处理|交付|发送|发来)/u.test(text)
   );
@@ -101,10 +110,16 @@ export function buildMeetingSummary(input: SummaryInput): MeetingSummary {
   const evidence = records.map(({ source }) => ({
     sourceId: source.sourceId,
     sourceKind: source.sourceKind,
+    attribution: source.attribution,
     textExcerpt: source.text,
     locator: source.locator,
   }));
-  const conflictSourceIds = new Set(findConflictEvidence(evidence).map(({ sourceId }) => sourceId));
+  const conflictSourceIds = new Set<string>();
+  for (let index = 1; index < evidence.length; index += 1) {
+    for (const source of findConflictEvidence(evidence.slice(0, index + 1))) {
+      conflictSourceIds.add(source.sourceId);
+    }
+  }
   const decisions = records.flatMap(({ source }) => {
     const disposition = decisionDisposition(source.text, conflictSourceIds.has(source.sourceId));
     return disposition === null

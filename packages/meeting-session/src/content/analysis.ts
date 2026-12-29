@@ -30,6 +30,14 @@ const GENERIC_TOPIC_TOKENS = new Set([
   '时间',
   '场景',
   '合成',
+  '确定',
+  '确认',
+  '决定',
+  '定为',
+  '调整',
+  '改为',
+  '更新',
+  '已经',
 ]);
 
 const VALUE_PATTERN =
@@ -337,7 +345,10 @@ function sharedTopic(left: string, right: string): string | null {
   const leftTokens = topicTokens(left);
   return (
     [...topicTokens(right)]
-      .filter((token) => leftTokens.has(token))
+      .filter(
+        (token) =>
+          leftTokens.has(token) && !/(?:已|经|确|定|为|调|整|改|更|新|仍|是|将|了)/u.test(token),
+      )
       .sort((a, b) => b.length - a.length || a.localeCompare(b))[0] ?? null
   );
 }
@@ -476,17 +487,37 @@ function normalizedRequirement(text: string): string {
   return normalized(text).replace(/的/gu, '');
 }
 
-export function missingContinuationTerms(card: MeetingCardContext, userText: string): string[] {
-  const cardText = [card.focus, ...card.continuations.map((item) => item.naturalSupplement)].join(
+export function missingContinuationTerms(
+  card: MeetingCardContext,
+  userText: string,
+  priorUserText = '',
+): string[] {
+  // Natural supplements contain prior-turn acknowledgements (for example, “你刚才说…”).
+  // Reusing those sentences as requirements makes a later turn ask the old answer again.
+  // The focus and speakable questions carry the stable unresolved slots without that history.
+  const cardText = [card.focus, ...card.continuations.map((item) => item.speakableExpression)].join(
     ' ',
   );
   const found = new Set<string>();
   for (const phrase of new Set(requirementMatches(cardText))) {
-    if (!hasResolvedRequirement(userText, phrase) && !hasCommittedToRequirement(userText, phrase)) {
+    const resolvedEarlier = hasResolvedRequirement(priorUserText, phrase);
+    if (
+      !resolvedEarlier &&
+      !hasResolvedRequirement(userText, phrase) &&
+      !hasCommittedToRequirement(userText, phrase)
+    ) {
       found.add(phrase);
     }
   }
   return [...found];
+}
+
+/** A stable meeting statement that explicitly closes or changes the current topic. */
+export function isTopicTransfer(text: string): boolean {
+  const content = cleanTranscriptText(text);
+  return /(?:议题|话题|培训|这项讨论).{0,16}(?:已(?:经)?结束|告一段落)|接下来(?:讨论|进入|转到)|下面(?:讨论|进入|转到)|(?:我们|现在)?转(?:到|向)(?:新的)?(?:议题|话题)|切换到(?:新的)?(?:议题|话题)/u.test(
+    content,
+  );
 }
 
 function hasCommittedToRequirement(userText: string, phrase: string): boolean {
@@ -546,7 +577,10 @@ export function analyzeOpportunity(input: OpportunityInput): OpportunityAnalysis
       .filter((item) => item.sourceKind === 'userUtterance')
       .map((item) => item.textExcerpt)
       .join(' ');
-    if (missingContinuationTerms(input.currentCard, userText).length === 0) return { kind: 'none' };
+    if (
+      missingContinuationTerms(input.currentCard, userText, input.priorUserText ?? '').length === 0
+    )
+      return { kind: 'none' };
     return {
       kind: 'request',
       classification: 'user-turn-ended',

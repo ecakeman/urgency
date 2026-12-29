@@ -308,6 +308,38 @@ describe('meeting replay processor', () => {
     expect(sameTimeFailureAfterRecovery.projection?.view.kind).toBe('error');
   });
 
+  it('cancels only the exact queued request identity', () => {
+    const cancelled = makeProcessor(requestOpportunity);
+    cancelled.apply(sessionStarted());
+    const cancelledRequest = cancelled.apply(systemAudioFinal()).request;
+    expect(cancelledRequest).toBeDefined();
+    cancelled.processor.cancelPendingRequests([cancelledRequest!]);
+    const cancelledResult = cancelled.apply(
+      resultEvent(cancelledRequest!, {
+        kind: 'newFocus',
+        card: cardFor(cancelledRequest!, systemAudioFinal()),
+      }),
+    );
+    expect(cancelledResult.status).toBe('ignored');
+    expect(cancelledResult.trace[0]?.reason).toBe('staleRequestResult');
+
+    const retained = makeProcessor(requestOpportunity);
+    retained.apply(sessionStarted());
+    const retainedRequest = retained.apply(systemAudioFinal()).request;
+    expect(retainedRequest).toBeDefined();
+    retained.processor.cancelPendingRequests([
+      { ...retainedRequest!, sessionGeneration: retainedRequest!.sessionGeneration + 1 },
+    ]);
+    const retainedResult = retained.apply(
+      resultEvent(retainedRequest!, {
+        kind: 'newFocus',
+        card: cardFor(retainedRequest!, systemAudioFinal()),
+      }),
+    );
+    expect(retainedResult.status).toBe('applied');
+    expect(retainedResult.cardChange.kind).toBe('published');
+  });
+
   it('does not unfreeze the current card when an older route recovery arrives during speech', () => {
     const published = publishInitialCard();
     const cardId = published.request!.cardId;

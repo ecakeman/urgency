@@ -607,6 +607,28 @@ describe('meeting session content regressions', () => {
     expect(commitment?.owner).toBe('test-user');
   });
 
+  it('keeps reported decisions and denied commitments unresolved after unrelated notes', () => {
+    const records = [
+      stableRecord('reported-decision', 1, '同事刚才确认预算已经确定为五万元。'),
+      stableRecord('denied-commitment', 2, '小王说我会提交报价，但我没有答应。', 'microphone'),
+      stableRecord('cross-conflict-a', 3, '切换日期已经确定为三月十五日。'),
+      stableRecord('cross-conflict-b', 4, '切换日期调整为三月十八日。'),
+      stableRecord('unrelated-budget-note', 5, '预算上限还待核对。'),
+    ];
+    const summary = buildMeetingSummary({
+      sessionId,
+      sessionGeneration: generation,
+      createdAt: at(5),
+      records,
+    });
+    const decision = (part: string) =>
+      summary.decisions.find(({ text }) => text.includes(part))?.disposition;
+    expect(decision('同事刚才确认预算')).toBe('unresolved');
+    expect(summary.actionItems.some(({ text }) => text.includes('小王说我会提交报价'))).toBe(false);
+    expect(decision('切换日期已经确定为三月十五日')).toBe('unresolved');
+    expect(decision('切换日期调整为三月十八日')).toBe('unresolved');
+  });
+
   it('keeps a same-topic conflict explicit instead of asserting the latest sentence as fact', async () => {
     const session = createMeetingSession();
     await session.apply(started());
@@ -675,6 +697,43 @@ describe('meeting session content regressions', () => {
     await session.waitForIdle();
     const continuation = session.getNodeSnapshot().currentCard?.continuations[0];
     expect(continuation?.naturalSupplement).toContain('培训的时间');
+  });
+
+  it('carries a resolved same-card fact across turns without asking the old requirement again', async () => {
+    const session = createMeetingSession();
+    await session.apply(started());
+    await session.apply(final('cross-round-card', 1, '你能把培训的时间和地点发过来吗？'));
+    await session.waitForIdle();
+
+    await session.apply(speech('microphone.speechStarted', 'cross-turn-one-start', 2, 'cross-one'));
+    await session.apply(
+      final(
+        'cross-turn-one-final',
+        3,
+        '培训的时间已经定在周四，地点稍后补。',
+        'microphone',
+        'cross-one',
+      ),
+    );
+    await session.apply(speech('asr.segment.ended', 'cross-turn-one-end', 4, 'cross-one'));
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard?.continuations).toHaveLength(1);
+    expect(session.getNodeSnapshot().currentCard?.continuations[0]?.speakableExpression).toContain(
+      '地点具体在哪里',
+    );
+
+    await session.apply(speech('microphone.speechStarted', 'cross-turn-two-start', 5, 'cross-two'));
+    await session.apply(
+      final('cross-turn-two-final', 6, '地点是上海会议中心。', 'microphone', 'cross-two'),
+    );
+    const ended = await session.apply(
+      speech('asr.segment.ended', 'cross-turn-two-end', 7, 'cross-two'),
+    );
+    expect(ended.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(false);
+    await session.waitForIdle();
+    const card = session.getNodeSnapshot().currentCard;
+    expect(card?.continuations).toHaveLength(1);
+    expect(card?.continuations[0]?.speakableExpression).not.toContain('培训的时间');
   });
 
   it('rejects unsupported money, dates, ownership, and commitment claims from a model draft', async () => {
@@ -798,6 +857,112 @@ describe('meeting session content regressions', () => {
     await session.waitForIdle();
     expect(session.getNodeSnapshot().currentCard).toBeNull();
     expect(session.getRendererState()?.view.kind).toBe('error');
+  });
+
+  it('rejects a named speaker invented for an anonymous meeting quote', async () => {
+    const model: MeetingModelAdapter = {
+      generate: (context) => ({
+        kind: 'newFocus' as const,
+        focus: '培训的时间和地点尚待明确。',
+        naturalSupplement: '张伟刚才说培训的时间和地点由你来定。',
+        speakableExpression: '请确认培训的时间和地点。',
+        sourceIds: [context.request.sourceIds[0]!],
+      }),
+    };
+    const session = createMeetingSession({ model, maxDraftAttempts: 1 });
+    await session.apply(started());
+    await session.apply(final('anonymous-speaker', 1, '你能把培训的时间和地点发过来吗？'));
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard).toBeNull();
+    expect(session.getRendererState()?.view.kind).toBe('error');
+  });
+
+  it('retires a pending continuation only on an explicit topic transfer', async () => {
+    const synthetic = createSyntheticModelAdapter();
+    let releaseContinuation: (() => void) | undefined;
+    const model: MeetingModelAdapter = {
+      generate: (context, feedback) => {
+        const draft = synthetic.generate(context, feedback);
+        if (context.request.requestKind !== 'continuation') return draft;
+        return new Promise((resolve) => {
+          releaseContinuation = () => resolve(draft);
+        });
+      },
+    };
+    const session = createMeetingSession({ model });
+    await session.apply(started());
+    await session.apply(final('transfer-focus', 1, '你能把培训的时间和地点发过来吗？'));
+    await session.waitForIdle();
+    await session.apply(speech('microphone.speechStarted', 'transfer-turn-start', 2));
+    await session.apply(
+      final(
+        'transfer-user-final',
+        3,
+        '培训的时间已经定在周四，地点稍后补。',
+        'microphone',
+        'user-turn',
+      ),
+    );
+    await session.apply(speech('asr.segment.ended', 'transfer-turn-end', 4));
+    while (releaseContinuation === undefined)
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const transfer = await session.apply(
+      final('topic-transfer', 5, '培训议题已结束，接下来讨论交通安排。'),
+    );
+    expect(transfer.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(
+      false,
+    );
+    releaseContinuation();
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard?.continuations).toHaveLength(0);
+
+    await session.apply(final('new-topic-question', 6, '请你确认交通安排的负责人，可以吗？'));
+    await session.waitForIdle();
+    const snapshot = session.getNodeSnapshot();
+    expect(snapshot.currentCard?.focus).toContain('交通安排的负责人');
+    expect(snapshot.history).toHaveLength(1);
+  });
+
+  it('does not retire a continuation for an ordinary same-topic meeting statement', async () => {
+    const synthetic = createSyntheticModelAdapter();
+    let releaseContinuation: (() => void) | undefined;
+    const model: MeetingModelAdapter = {
+      generate: (context, feedback) => {
+        const draft = synthetic.generate(context, feedback);
+        if (context.request.requestKind !== 'continuation') return draft;
+        return new Promise((resolve) => {
+          releaseContinuation = () => resolve(draft);
+        });
+      },
+    };
+    const session = createMeetingSession({ model });
+    await session.apply(started());
+    await session.apply(final('ordinary-focus', 1, '你能把培训的时间和地点发过来吗？'));
+    await session.waitForIdle();
+    await session.apply(speech('microphone.speechStarted', 'ordinary-turn-start', 2));
+    await session.apply(
+      final(
+        'ordinary-user-final',
+        3,
+        '培训的时间已经定在周四，地点稍后补。',
+        'microphone',
+        'user-turn',
+      ),
+    );
+    await session.apply(speech('asr.segment.ended', 'ordinary-turn-end', 4));
+    while (releaseContinuation === undefined)
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const ordinary = await session.apply(
+      final('ordinary-meeting-note', 5, '培训材料已经发给参会者。'),
+    );
+    expect(ordinary.trace.some(({ eventType }) => eventType === 'generation.requested')).toBe(
+      false,
+    );
+    releaseContinuation();
+    await session.waitForIdle();
+    expect(session.getNodeSnapshot().currentCard?.continuations).toHaveLength(1);
   });
 
   it('does not let an unresolved role hide a settled conditional consequence', async () => {

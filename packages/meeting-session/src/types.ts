@@ -30,6 +30,7 @@ export type OpportunityClassification =
 export type ContextEvidence = {
   readonly sourceId: string;
   readonly sourceKind: Source['sourceKind'];
+  readonly attribution: Source['attribution'];
   readonly textExcerpt: string;
   readonly locator: Source['locator'];
 };
@@ -59,6 +60,8 @@ export type OpportunityInput = {
   readonly trigger: ReplayTrigger;
   readonly evidence: readonly ContextEvidence[];
   readonly currentCard: MeetingCardContext | null;
+  /** Earlier user facts retained by the same card, kept separate from this turn's evidence. */
+  readonly priorUserText?: string;
 };
 
 export type ModelDraft =

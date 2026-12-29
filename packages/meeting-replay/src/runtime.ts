@@ -142,6 +142,18 @@ export class ReplayRuntime {
     }
   }
 
+  cancelPendingRequests(requests: readonly ModelRequest[]): void {
+    const identities = new Set(
+      requests.map(
+        (request) => `${request.sessionId}:${request.sessionGeneration}:${request.requestId}`,
+      ),
+    );
+    for (const [requestId, pending] of this.pendingRequests) {
+      const identity = `${pending.sessionId}:${pending.sessionGeneration}:${requestId}`;
+      if (identities.has(identity)) this.pendingRequests.delete(requestId);
+    }
+  }
+
   cancelPendingForRoute(inputRoute: InputRoute): void {
     for (const [requestId, request] of this.pendingRequests) {
       if (
