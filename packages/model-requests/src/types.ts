@@ -149,6 +149,7 @@ export class ModelRequestError extends Error {
     readonly code:
       | ModelRequestDiagnosticCode
       | 'request_cancelled'
+      | 'request_already_completed'
       | 'idempotency_conflict'
       | 'disposed',
   ) {

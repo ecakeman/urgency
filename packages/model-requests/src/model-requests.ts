@@ -1,4 +1,4 @@
-import { ModelRequestSchema } from '@urgency/contracts';
+import { IdentifierSchema, ModelRequestSchema } from '@urgency/contracts';
 import type {
   ChatCompletionInput,
   ChatCompletionResponse,
@@ -251,6 +251,7 @@ export class ModelRequestClient implements MeetingModelAdapter {
   private readonly textModel: string;
   private readonly visionModel: string;
   private readonly operations = new Map<string, Operation>();
+  private readonly completedRequests = new Map<string, string>();
   private readonly previews = new Map<string, PreviewState>();
   private disposed = false;
 
@@ -298,7 +299,11 @@ export class ModelRequestClient implements MeetingModelAdapter {
     const parsedRequest = ModelRequestSchema.safeParse(context.request);
     if (!parsedRequest.success) return Promise.reject(new ModelRequestError('provider_protocol'));
     const allowedSourceIds = new Set(context.request.sourceIds);
-    if (context.evidence.some((item) => !allowedSourceIds.has(item.sourceId))) {
+    const evidenceSourceIds = new Set(context.evidence.map((item) => item.sourceId));
+    if (
+      evidenceSourceIds.size !== allowedSourceIds.size ||
+      [...allowedSourceIds].some((sourceId) => !evidenceSourceIds.has(sourceId))
+    ) {
       return Promise.reject(new ModelRequestError('provider_protocol'));
     }
     const fingerprint = requestFingerprint({ context, feedback });
@@ -347,7 +352,11 @@ export class ModelRequestClient implements MeetingModelAdapter {
   submitTextHelp(input: TextHelpInput): Promise<HelpResult> {
     this.assertNotDisposed();
     const question = input.question.trim();
-    if (!input.requestId.trim() || !question) {
+    if (
+      !IdentifierSchema.safeParse(input.requestId).success ||
+      !validHelpContext(input.context) ||
+      !question
+    ) {
       return Promise.reject(new ModelRequestError('provider_protocol'));
     }
     return this.startOnce(
@@ -363,7 +372,7 @@ export class ModelRequestClient implements MeetingModelAdapter {
   createScreenshotPreview(input: ScreenshotPreviewInput): ScreenshotPreview {
     this.assertNotDisposed();
     const question = input.question.trim();
-    if (!question || !input.context.sessionId.trim())
+    if (!question || !validHelpContext(input.context))
       throw new ModelRequestError('provider_protocol');
     this.validateScreenshot(input.screenshot);
     const previewId = this.idFactory();
@@ -458,6 +467,7 @@ export class ModelRequestClient implements MeetingModelAdapter {
     for (const preview of this.previews.values()) this.releasePreview(preview);
     this.previews.clear();
     this.operations.clear();
+    this.completedRequests.clear();
   }
 
   private startOnce<T>(
@@ -474,6 +484,16 @@ export class ModelRequestClient implements MeetingModelAdapter {
       }
       return prior.promise as Promise<T>;
     }
+    const completedFingerprint = this.completedRequests.get(requestId);
+    if (completedFingerprint !== undefined) {
+      return Promise.reject(
+        new ModelRequestError(
+          completedFingerprint === fingerprint
+            ? 'request_already_completed'
+            : 'idempotency_conflict',
+        ),
+      );
+    }
     const operation: Operation = {
       requestId,
       operationId: this.idFactory(),
@@ -486,8 +506,23 @@ export class ModelRequestClient implements MeetingModelAdapter {
       promise: undefined,
     };
     this.operations.set(requestId, operation);
-    operation.promise = Promise.resolve().then(() => execute(operation));
-    return operation.promise as Promise<T>;
+    const promise = Promise.resolve().then(() => execute(operation));
+    operation.promise = promise;
+    void promise.then(
+      () => this.finishOperation(operation),
+      () => this.finishOperation(operation),
+    );
+    return promise;
+  }
+
+  private finishOperation(operation: Operation): void {
+    if (this.operations.get(operation.requestId) !== operation) return;
+    this.operations.delete(operation.requestId);
+    this.completedRequests.set(operation.requestId, operation.fingerprint);
+    if (this.completedRequests.size > 4096) {
+      const oldest = this.completedRequests.keys().next().value;
+      if (oldest !== undefined) this.completedRequests.delete(oldest);
+    }
   }
 
   private async runHelp(
@@ -537,7 +572,6 @@ export class ModelRequestClient implements MeetingModelAdapter {
           response_format: { type: 'json_object' },
         },
         lease,
-        createdAt,
       );
       const answer = parseHelpAnswer(completion.content);
       if (!answer) this.fail('provider_protocol', service, operation);
@@ -569,7 +603,6 @@ export class ModelRequestClient implements MeetingModelAdapter {
     model: string,
     body: Readonly<Record<string, unknown>>,
     existingLease?: ProviderLease,
-    existingCreatedAt?: string,
   ): Promise<HttpCompletion> {
     const lease = existingLease ?? (await this.acquireLease(operation, service));
     this.assertPublishable(operation);
@@ -613,7 +646,7 @@ export class ModelRequestClient implements MeetingModelAdapter {
               inputTokens: completion.usage.promptTokens,
               outputTokens: completion.usage.completionTokens,
             },
-            createdAt: existingCreatedAt ?? timestamp(this.now),
+            createdAt: timestamp(this.now),
           };
           try {
             const report = this.config.onUsage?.(usageRecord);
@@ -715,7 +748,8 @@ export class ModelRequestClient implements MeetingModelAdapter {
       screenshot.width < 1 ||
       screenshot.height < 1 ||
       screenshot.width > this.config.maxImageWidth ||
-      screenshot.height > this.config.maxImageHeight
+      screenshot.height > this.config.maxImageHeight ||
+      !hasExpectedImageSignature(screenshot)
     ) {
       this.diagnose({ code: 'image_limit_exceeded', service: 'vision' });
       throw new ModelRequestError('image_limit_exceeded');
@@ -766,6 +800,24 @@ export class ModelRequestClient implements MeetingModelAdapter {
   private assertNotDisposed(): void {
     if (this.disposed) throw new ModelRequestError('disposed');
   }
+}
+
+function hasExpectedImageSignature(screenshot: Screenshot): boolean {
+  if (screenshot.mediaType === 'image/png') {
+    const signature = [137, 80, 78, 71, 13, 10, 26, 10];
+    return signature.every((byte, index) => screenshot.bytes[index] === byte);
+  }
+  return (
+    screenshot.bytes[0] === 0xff && screenshot.bytes[1] === 0xd8 && screenshot.bytes[2] === 0xff
+  );
+}
+
+function validHelpContext(context: HelpContext): boolean {
+  return (
+    IdentifierSchema.safeParse(context.sessionId).success &&
+    Number.isSafeInteger(context.sessionGeneration) &&
+    context.sessionGeneration >= 0
+  );
 }
 
 export function createModelRequestClient(config: ModelRequestConfig): ModelRequestClient {

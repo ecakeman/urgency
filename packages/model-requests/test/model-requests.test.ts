@@ -181,7 +181,7 @@ describe('model request adapter', () => {
 
   it('does no lease or model request for preview or cancel; submit sends one vision request with its own lease', async () => {
     const { client, leases, transport, usage } = makeClient();
-    const original = new Uint8Array([1, 2, 3, 4]);
+    const original = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
     const cancelled = client.createScreenshotPreview({
       question: 'What should I ask about this slide?',
       context: helpContext(),
@@ -191,7 +191,7 @@ describe('model request adapter', () => {
     expect(transport.calls).toHaveLength(0);
     expect(client.cancelScreenshotPreview(cancelled.previewId)).toBe(true);
     expect(transport.calls).toHaveLength(0);
-    expect(original).toEqual(new Uint8Array([1, 2, 3, 4]));
+    expect(original).toEqual(new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]));
 
     transport.handler = async () =>
       jsonResponse(
@@ -224,7 +224,7 @@ describe('model request adapter', () => {
     const content = messages[1]?.content as Array<Record<string, unknown>>;
     expect(content[0]?.text).toContain('meetingContext');
     expect(content[1]?.image_url).toMatchObject({
-      url: 'data:image/png;base64,AQIDBA==',
+      url: 'data:image/png;base64,iVBORw0KGgoBAgME',
     });
     expect(usage).toHaveLength(1);
   });
@@ -309,7 +309,12 @@ describe('model request adapter', () => {
     const preview = wrongService.client.createScreenshotPreview({
       question: 'What does this page leave open?',
       context: helpContext(),
-      screenshot: { bytes: new Uint8Array([9]), mediaType: 'image/jpeg', width: 10, height: 10 },
+      screenshot: {
+        bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+        mediaType: 'image/jpeg',
+        width: 10,
+        height: 10,
+      },
     });
     await expect(wrongService.client.submitScreenshot(preview.previewId)).rejects.toMatchObject({
       code: 'lease_invalid',
@@ -368,6 +373,23 @@ describe('model request adapter', () => {
     expect(transport.calls).toHaveLength(2);
   });
 
+  it('does not resend a completed request id or allow it to be rebound to new content', async () => {
+    const { client, transport } = makeClient();
+    const input = {
+      requestId: 'completed-id',
+      question: 'Is the deadline confirmed?',
+      context: helpContext(),
+    };
+    await client.submitTextHelp(input);
+    await expect(client.submitTextHelp(input)).rejects.toMatchObject({
+      code: 'request_already_completed',
+    });
+    await expect(
+      client.submitTextHelp({ ...input, question: 'Different request content.' }),
+    ).rejects.toMatchObject({ code: 'idempotency_conflict' });
+    expect(transport.calls).toHaveLength(1);
+  });
+
   it('times out an injected transport even if it ignores AbortSignal', async () => {
     let fireTimeout: (() => void) | undefined;
     const { client, transport, usage } = makeClient({
@@ -402,7 +424,7 @@ describe('model request adapter', () => {
         question: 'Explain this chart.',
         context: helpContext(),
         screenshot: {
-          bytes: new Uint8Array([1, 2, 3, 4]),
+          bytes: new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]),
           mediaType: 'image/png',
           width: 10,
           height: 10,
@@ -412,6 +434,24 @@ describe('model request adapter', () => {
     expect(leases.calls).toHaveLength(0);
     expect(transport.calls).toHaveLength(0);
     expect(diagnostics).toContainEqual({ code: 'image_limit_exceeded', service: 'vision' });
+  });
+
+  it('rejects an image whose declared media type does not match its file signature', () => {
+    const { client, transport, leases } = makeClient();
+    expect(() =>
+      client.createScreenshotPreview({
+        question: 'What does this image show?',
+        context: helpContext(),
+        screenshot: {
+          bytes: new Uint8Array([1, 2, 3, 4]),
+          mediaType: 'image/png',
+          width: 10,
+          height: 10,
+        },
+      }),
+    ).toThrowError(ModelRequestError);
+    expect(leases.calls).toHaveLength(0);
+    expect(transport.calls).toHaveLength(0);
   });
 
   it('does not publish extra or out-of-snapshot model output', async () => {
