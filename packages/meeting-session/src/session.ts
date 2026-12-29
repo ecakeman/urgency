@@ -256,7 +256,8 @@ function extractRequestObject(text: string): string | null {
   const candidate = candidates.find((value) => value !== undefined)?.trim();
   if (candidate === undefined) return null;
   const object = candidate
-    .replace(/^(?:一下|这件事|再确认一下|再确认|确认一下|确认|决定|把|将|先)/u, '')
+    .replace(/^(?:(?:你|您)(?:这边)?|麻烦你?|请|先|再|把|将)+/u, '')
+    .replace(/^(?:再确认一下|确认一下|确认下|确认清楚|确认|决定|明确|说明|回复|处理|看一下)/u, '')
     .replace(/(?:可以吗|好吗|对吗|请问|呢|吗|[？?。！!，,])+$/u, '')
     .trim();
   if (object.length < 4 || /^(?:确认|决定|说明|回复|处理|看一下)$/u.test(object)) return null;
@@ -520,16 +521,15 @@ function issueList(
     if (!citesUserTurn)
       return { parsed: value, issues: ['continuation must cite the stable user turn'] };
   }
-  const evidenceVerbatim = normalized(context.evidence.map((item) => item.textExcerpt).join(' '));
+  const citedEvidence = context.evidence.filter((item) => value.sourceIds.includes(item.sourceId));
+  const citedEvidenceText = citedEvidence.map((item) => item.textExcerpt).join(' ');
+  const evidenceVerbatim = normalized(citedEvidenceText);
   const draftText =
     value.kind === 'newFocus'
       ? `${value.focus} ${value.naturalSupplement} ${value.speakableExpression}`
       : `${value.naturalSupplement} ${value.speakableExpression}`;
   const unsupportedNumbers = valuesMentioned(draftText).filter(
-    (valueMentioned) =>
-      !valuesMentioned(context.evidence.map((item) => item.textExcerpt).join(' ')).includes(
-        valueMentioned,
-      ),
+    (valueMentioned) => !valuesMentioned(citedEvidenceText).includes(valueMentioned),
   );
   if (unsupportedNumbers.length > 0) {
     return {

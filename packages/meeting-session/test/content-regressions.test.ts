@@ -83,21 +83,22 @@ describe('meeting session content regressions', () => {
     const session = createMeetingSession();
     await session.apply(started());
     await session.apply(final('generic-confirm', 1, '请确认。'));
+    await session.apply(final('generic-confirm-you', 2, '请你确认一下。'));
     await session.waitForIdle();
     expect(session.getNodeSnapshot().currentCard).toBeNull();
 
     await session.apply(
-      final('reported-question', 2, '同事刚才问我能否提前，我已经告诉她可以了。'),
+      final('reported-question', 3, '同事刚才问我能否提前，我已经告诉她可以了。'),
     );
     await session.waitForIdle();
     expect(session.getNodeSnapshot().currentCard).toBeNull();
 
-    await session.apply(final('inventory', 3, '上周五完成了物料盘点。'));
-    await session.apply(final('printer', 4, '办公区的打印机还没有换墨盒。'));
+    await session.apply(final('inventory', 4, '上周五完成了物料盘点。'));
+    await session.apply(final('printer', 5, '办公区的打印机还没有换墨盒。'));
     await session.waitForIdle();
     expect(session.getNodeSnapshot().currentCard).toBeNull();
 
-    await session.apply(final('concrete-request', 5, '你能把培训的时间和地点发过来吗？'));
+    await session.apply(final('concrete-request', 6, '你能把培训的时间和地点发过来吗？'));
     await session.waitForIdle();
     expect(session.getNodeSnapshot().currentCard?.focus).toContain('培训的时间和地点');
   });
