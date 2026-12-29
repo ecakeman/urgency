@@ -22,5 +22,8 @@
   },
   "dependencies": {
     "@urgency/contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8"
   }
 }

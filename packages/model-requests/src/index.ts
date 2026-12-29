@@ -7,6 +7,7 @@ export type {
   ContextEvidence,
   GenerationContext,
   HelpContext,
+  HelpDraft,
   HelpResult,
   LeaseAcquireInput,
   MeetingCardContext,

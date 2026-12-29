@@ -99,12 +99,19 @@ export type HelpContext = {
   readonly currentCard: MeetingCardContext | null;
 };
 
+export type HelpDraft = {
+  readonly focus: string;
+  readonly naturalSupplement: string;
+  readonly speakableExpression: string;
+  readonly sourceIds: readonly string[];
+};
+
 export type HelpResult = {
   readonly requestId: string;
   readonly operationId: string;
   readonly leaseId: string;
   readonly createdAt: string;
-  readonly answer: string;
+  readonly draft: HelpDraft;
   readonly usage?: ModelUsage;
 };
 

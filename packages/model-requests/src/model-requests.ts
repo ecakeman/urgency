@@ -1,3 +1,4 @@
+import { inflateSync } from 'node:zlib';
 import { IdentifierSchema, ModelRequestSchema } from '@urgency/contracts';
 import type {
   ChatCompletionInput,
@@ -5,6 +6,7 @@ import type {
   ChatCompletionTransport,
   GenerationContext,
   HelpContext,
+  HelpDraft,
   HelpResult,
   MeetingModelAdapter,
   ModelDraft,
@@ -22,6 +24,7 @@ import type {
 import { ModelRequestError } from './types.js';
 
 type Operation = {
+  readonly kind: 'standard' | 'generation';
   readonly requestId: string;
   readonly operationId: string;
   readonly sessionId: string;
@@ -30,7 +33,25 @@ type Operation = {
   cancelled: boolean;
   requestSent: boolean;
   leaseController: AbortController | undefined;
+  leaseFlightKey: string | undefined;
   promise: Promise<unknown> | undefined;
+};
+
+type GenerationHistory = {
+  readonly contextFingerprint: string;
+  readonly attemptedFeedback: Set<string>;
+  attempts: number;
+  hasPriorSourceBoundDraft: boolean;
+  failed: boolean;
+};
+
+type LeaseFlight = {
+  readonly key: string;
+  readonly controller: AbortController;
+  readonly waiters: Set<Operation>;
+  promise: Promise<ProviderLease>;
+  timer: unknown;
+  active: boolean;
 };
 
 type PreviewState = {
@@ -43,13 +64,14 @@ type PreviewState = {
 };
 
 type HttpCompletion = {
-  readonly content: string;
+  readonly content?: string;
   readonly usage?: { readonly promptTokens: number; readonly completionTokens: number };
 };
 
 const DEFAULT_TEXT_MODEL = 'qwen-plus';
 const DEFAULT_VISION_MODEL = 'qwen3-vl-plus';
 const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_GENERATION_ATTEMPTS = 3;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -119,11 +141,13 @@ function endpointIsSafe(value: string): boolean {
 }
 
 function parseCompletion(value: unknown): HttpCompletion | undefined {
-  if (!isRecord(value) || !Array.isArray(value.choices)) return undefined;
-  const firstChoice = value.choices[0];
-  if (!isRecord(firstChoice) || !isRecord(firstChoice.message)) return undefined;
-  const content = firstChoice.message.content;
-  if (typeof content !== 'string' || content.trim().length === 0) return undefined;
+  if (!isRecord(value)) return undefined;
+  const firstChoice = Array.isArray(value.choices) ? value.choices[0] : undefined;
+  const message =
+    isRecord(firstChoice) && isRecord(firstChoice.message) ? firstChoice.message : undefined;
+  const rawContent = message?.content;
+  const content =
+    typeof rawContent === 'string' && rawContent.trim().length > 0 ? rawContent : undefined;
   let usage: HttpCompletion['usage'];
   if (isRecord(value.usage)) {
     const inputTokens = value.usage.prompt_tokens;
@@ -132,7 +156,7 @@ function parseCompletion(value: unknown): HttpCompletion | undefined {
       usage = { promptTokens: inputTokens, completionTokens: outputTokens };
     }
   }
-  return { content, ...(usage ? { usage } : {}) };
+  return { ...(content ? { content } : {}), ...(usage ? { usage } : {}) };
 }
 
 function parseModelDraft(
@@ -200,25 +224,42 @@ function parseModelDraft(
   return undefined;
 }
 
-function validSourceIds(value: unknown, allowed: readonly string[]): value is string[] {
+function validSourceIds(
+  value: unknown,
+  allowed: readonly string[],
+  allowEmpty = false,
+): value is string[] {
   return (
     Array.isArray(value) &&
-    value.length > 0 &&
+    (allowEmpty || value.length > 0) &&
     value.every((sourceId) => typeof sourceId === 'string' && allowed.includes(sourceId)) &&
     new Set(value).size === value.length
   );
 }
 
-function parseHelpAnswer(text: string): string | undefined {
+function parseHelpDraft(text: string, allowedSourceIds: readonly string[]): HelpDraft | undefined {
   let value: unknown;
   try {
     value = JSON.parse(text);
   } catch {
     return undefined;
   }
-  if (!isRecord(value) || !exactKeys(value, ['answer']) || !nonBlank(value.answer))
+  if (
+    !isRecord(value) ||
+    !exactKeys(value, ['focus', 'naturalSupplement', 'sourceIds', 'speakableExpression']) ||
+    !nonBlank(value.focus) ||
+    !nonBlank(value.naturalSupplement) ||
+    !nonBlank(value.speakableExpression) ||
+    !validSourceIds(value.sourceIds, allowedSourceIds, true)
+  ) {
     return undefined;
-  return value.answer;
+  }
+  return {
+    focus: value.focus,
+    naturalSupplement: value.naturalSupplement,
+    speakableExpression: value.speakableExpression,
+    sourceIds: value.sourceIds,
+  };
 }
 
 function requestFingerprint(value: unknown): string {
@@ -252,6 +293,10 @@ export class ModelRequestClient implements MeetingModelAdapter {
   private readonly visionModel: string;
   private readonly operations = new Map<string, Operation>();
   private readonly completedRequests = new Map<string, string>();
+  private readonly generationHistory = new Map<string, GenerationHistory>();
+  private readonly leaseCache = new Map<string, ProviderLease>();
+  private readonly leaseExpiryTimers = new Map<string, unknown>();
+  private readonly leaseFlights = new Map<string, LeaseFlight>();
   private readonly previews = new Map<string, PreviewState>();
   private disposed = false;
 
@@ -293,26 +338,99 @@ export class ModelRequestClient implements MeetingModelAdapter {
       throw new Error('model name is required');
   }
 
-  /** A model request is sent once for each requestId; duplicate calls share its result. */
+  /** A logical generation can have a bounded source-bound quality revision sequence. */
   generate(context: GenerationContext, feedback: readonly string[]): Promise<ModelDraft> {
     this.assertNotDisposed();
-    const parsedRequest = ModelRequestSchema.safeParse(context.request);
+    let snapshot: GenerationContext;
+    try {
+      snapshot = structuredClone(context);
+    } catch {
+      return Promise.reject(new ModelRequestError('provider_protocol'));
+    }
+    if (!isRecord(snapshot) || !isRecord(snapshot.request) || !Array.isArray(snapshot.evidence)) {
+      return Promise.reject(new ModelRequestError('provider_protocol'));
+    }
+    const parsedRequest = ModelRequestSchema.safeParse(snapshot.request);
     if (!parsedRequest.success) return Promise.reject(new ModelRequestError('provider_protocol'));
-    const allowedSourceIds = new Set(context.request.sourceIds);
-    const evidenceSourceIds = new Set(context.evidence.map((item) => item.sourceId));
+    const allowedSourceIds = new Set(snapshot.request.sourceIds);
+    const evidenceSourceIds = new Set(
+      snapshot.evidence.map((item) => (isRecord(item) ? item.sourceId : undefined)),
+    );
     if (
       evidenceSourceIds.size !== allowedSourceIds.size ||
+      [...evidenceSourceIds].some((sourceId) => typeof sourceId !== 'string') ||
       [...allowedSourceIds].some((sourceId) => !evidenceSourceIds.has(sourceId))
     ) {
       return Promise.reject(new ModelRequestError('provider_protocol'));
     }
-    const fingerprint = requestFingerprint({ context, feedback });
-    return this.startOnce(
-      context.request.requestId,
-      context.request.sessionId,
-      context.request.sessionGeneration,
-      fingerprint,
-      async (operation) => {
+    if (!Array.isArray(feedback) || !feedback.every(nonBlank)) {
+      return Promise.reject(new ModelRequestError('provider_protocol'));
+    }
+    const normalizedFeedback = feedback.map((item) => item.trim());
+    const requestId = snapshot.request.requestId;
+    const contextFingerprint = requestFingerprint(snapshot);
+    const feedbackFingerprint = requestFingerprint(normalizedFeedback);
+    const attemptFingerprint = requestFingerprint({
+      contextFingerprint,
+      feedback: normalizedFeedback,
+    });
+    const active = this.operations.get(requestId);
+    if (active) {
+      if (active.kind !== 'generation' || active.fingerprint !== attemptFingerprint) {
+        return Promise.reject(new ModelRequestError('idempotency_conflict'));
+      }
+      return active.promise as Promise<ModelDraft>;
+    }
+    if (this.completedRequests.has(requestId)) {
+      return Promise.reject(new ModelRequestError('idempotency_conflict'));
+    }
+    let history = this.generationHistory.get(requestId);
+    if (history) {
+      if (history.contextFingerprint !== contextFingerprint) {
+        return Promise.reject(new ModelRequestError('idempotency_conflict'));
+      }
+      if (history.attemptedFeedback.has(feedbackFingerprint)) {
+        return Promise.reject(new ModelRequestError('request_already_completed'));
+      }
+      if (history.failed || !history.hasPriorSourceBoundDraft || normalizedFeedback.length === 0) {
+        return Promise.reject(new ModelRequestError('idempotency_conflict'));
+      }
+      if (history.attempts >= MAX_GENERATION_ATTEMPTS) {
+        return Promise.reject(new ModelRequestError('request_already_completed'));
+      }
+    } else {
+      if (normalizedFeedback.length > 0) {
+        return Promise.reject(new ModelRequestError('idempotency_conflict'));
+      }
+      history = {
+        contextFingerprint,
+        attemptedFeedback: new Set(),
+        attempts: 0,
+        hasPriorSourceBoundDraft: false,
+        failed: false,
+      };
+      this.generationHistory.set(requestId, history);
+      this.trimGenerationHistory();
+    }
+    history.attemptedFeedback.add(feedbackFingerprint);
+    history.attempts += 1;
+    const operation: Operation = {
+      kind: 'generation',
+      requestId,
+      operationId: this.idFactory(),
+      sessionId: snapshot.request.sessionId,
+      sessionGeneration: snapshot.request.sessionGeneration,
+      fingerprint: attemptFingerprint,
+      cancelled: false,
+      requestSent: false,
+      leaseController: undefined,
+      leaseFlightKey: undefined,
+      promise: undefined,
+    };
+    this.operations.set(requestId, operation);
+    const currentHistory = history;
+    const promise = Promise.resolve()
+      .then(async () => {
         const completion = await this.complete(operation, 'model', this.textModel, {
           messages: [
             {
@@ -325,12 +443,12 @@ export class ModelRequestClient implements MeetingModelAdapter {
               content: jsonObjectPrompt(
                 'Keep evidence items, the user utterance, and prior card context distinct. Follow the request kind.',
                 {
-                  request: context.request,
-                  trigger: context.trigger,
-                  analysis: context.analysis,
-                  evidence: context.evidence,
-                  currentCard: context.currentCard,
-                  feedback,
+                  request: snapshot.request,
+                  trigger: snapshot.trigger,
+                  analysis: snapshot.analysis,
+                  evidence: snapshot.evidence,
+                  currentCard: snapshot.currentCard,
+                  feedback: normalizedFeedback,
                 },
               ),
             },
@@ -338,15 +456,30 @@ export class ModelRequestClient implements MeetingModelAdapter {
           response_format: { type: 'json_object' },
         });
         const draft = parseModelDraft(
-          completion.content,
-          context.request.requestKind,
-          context.request.sourceIds,
+          completion.content ?? '',
+          snapshot.request.requestKind,
+          snapshot.request.sourceIds,
         );
         if (!draft) this.fail('provider_protocol', 'model', operation);
         this.assertPublishable(operation);
         return draft;
-      },
-    );
+      })
+      .then(
+        (draft) => {
+          currentHistory.hasPriorSourceBoundDraft =
+            draft.kind !== 'noSupplement' && draft.sourceIds.length > 0;
+          return draft;
+        },
+        (error: unknown) => {
+          currentHistory.failed = true;
+          throw error;
+        },
+      )
+      .finally(() => {
+        if (this.operations.get(requestId) === operation) this.operations.delete(requestId);
+      });
+    operation.promise = promise;
+    return promise;
   }
 
   submitTextHelp(input: TextHelpInput): Promise<HelpResult> {
@@ -359,12 +492,13 @@ export class ModelRequestClient implements MeetingModelAdapter {
     ) {
       return Promise.reject(new ModelRequestError('provider_protocol'));
     }
+    const context = cloneHelpContext(input.context);
     return this.startOnce(
       input.requestId,
-      input.context.sessionId,
-      input.context.sessionGeneration,
-      requestFingerprint({ input: { ...input, question } }),
-      (operation) => this.runHelp(operation, question, input.context, 'model'),
+      context.sessionId,
+      context.sessionGeneration,
+      requestFingerprint({ input: { ...input, question, context } }),
+      (operation) => this.runHelp(operation, question, context, 'model'),
     );
   }
 
@@ -374,14 +508,35 @@ export class ModelRequestClient implements MeetingModelAdapter {
     const question = input.question.trim();
     if (!question || !validHelpContext(input.context))
       throw new ModelRequestError('provider_protocol');
-    this.validateScreenshot(input.screenshot);
+    if (this.previews.size > 0) {
+      this.diagnose({ code: 'image_limit_exceeded', service: 'vision' });
+      throw new ModelRequestError('image_limit_exceeded');
+    }
+    if (
+      input.screenshot.bytes.byteLength === 0 ||
+      input.screenshot.bytes.byteLength > this.config.maxImageBytes
+    ) {
+      this.diagnose({ code: 'image_limit_exceeded', service: 'vision' });
+      throw new ModelRequestError('image_limit_exceeded');
+    }
     const previewId = this.idFactory();
     if (this.previews.has(previewId)) throw new ModelRequestError('idempotency_conflict');
-    const screenshot: Screenshot = { ...input.screenshot, bytes: input.screenshot.bytes.slice() };
+    const screenshot: Screenshot = {
+      ...input.screenshot,
+      bytes: new Uint8Array(input.screenshot.bytes),
+    };
+    let context: HelpContext;
+    try {
+      this.validateScreenshot(screenshot);
+      context = cloneHelpContext(input.context);
+    } catch (error) {
+      screenshot.bytes.fill(0);
+      throw error;
+    }
     this.previews.set(previewId, {
       previewId,
       question,
-      context: input.context,
+      context,
       screenshot,
       requestId: undefined,
       promise: undefined,
@@ -437,7 +592,10 @@ export class ModelRequestClient implements MeetingModelAdapter {
     const operation = this.operations.get(requestId);
     if (!operation) return false;
     operation.cancelled = true;
-    if (!operation.requestSent) operation.leaseController?.abort();
+    if (!operation.requestSent) {
+      operation.leaseController?.abort();
+      this.detachLeaseWaiter(operation);
+    }
     return true;
   }
 
@@ -458,6 +616,7 @@ export class ModelRequestClient implements MeetingModelAdapter {
         this.cancelScreenshotPreview(preview.previewId);
       }
     }
+    this.forgetSessionLeases(sessionId);
   }
 
   dispose(): void {
@@ -465,9 +624,19 @@ export class ModelRequestClient implements MeetingModelAdapter {
     this.disposed = true;
     for (const operation of this.operations.values()) this.cancelRequest(operation.requestId);
     for (const preview of this.previews.values()) this.releasePreview(preview);
+    for (const flight of this.leaseFlights.values()) {
+      flight.active = false;
+      this.clearTimeout(flight.timer);
+      flight.controller.abort();
+    }
     this.previews.clear();
     this.operations.clear();
     this.completedRequests.clear();
+    this.generationHistory.clear();
+    this.leaseCache.clear();
+    for (const timer of this.leaseExpiryTimers.values()) this.clearTimeout(timer);
+    this.leaseExpiryTimers.clear();
+    this.leaseFlights.clear();
   }
 
   private startOnce<T>(
@@ -494,7 +663,11 @@ export class ModelRequestClient implements MeetingModelAdapter {
         ),
       );
     }
+    if (this.generationHistory.has(requestId)) {
+      return Promise.reject(new ModelRequestError('idempotency_conflict'));
+    }
     const operation: Operation = {
+      kind: 'standard',
       requestId,
       operationId: this.idFactory(),
       sessionId,
@@ -503,6 +676,7 @@ export class ModelRequestClient implements MeetingModelAdapter {
       cancelled: false,
       requestSent: false,
       leaseController: undefined,
+      leaseFlightKey: undefined,
       promise: undefined,
     };
     this.operations.set(requestId, operation);
@@ -517,11 +691,20 @@ export class ModelRequestClient implements MeetingModelAdapter {
 
   private finishOperation(operation: Operation): void {
     if (this.operations.get(operation.requestId) !== operation) return;
+    if (operation.kind === 'generation') return;
     this.operations.delete(operation.requestId);
     this.completedRequests.set(operation.requestId, operation.fingerprint);
     if (this.completedRequests.size > 4096) {
       const oldest = this.completedRequests.keys().next().value;
       if (oldest !== undefined) this.completedRequests.delete(oldest);
+    }
+  }
+
+  private trimGenerationHistory(): void {
+    while (this.generationHistory.size > 4096) {
+      const oldest = this.generationHistory.keys().next().value;
+      if (oldest === undefined) return;
+      this.generationHistory.delete(oldest);
     }
   }
 
@@ -538,7 +721,7 @@ export class ModelRequestClient implements MeetingModelAdapter {
       this.assertPublishable(operation);
       const createdAt = timestamp(this.now);
       const userText = jsonObjectPrompt(
-        'Answer the user with useful meeting-aware guidance. Keep the user question, attributed meeting evidence, and screenshot observations distinct. Do not invent a source or claim that a model inference was said in the meeting. Return only {"answer":"..."}.',
+        'Answer with one concrete focus, a natural supplement, and a speakable expression. Keep the user question, attributed meeting evidence, and screenshot observations distinct. Do not invent a source or claim that a model inference was said in the meeting. Cite meeting-context sourceIds separately. Return only {"focus":"...","naturalSupplement":"...","speakableExpression":"...","sourceIds":[...]}.',
         {
           question,
           meetingContext: { evidence: context.evidence, currentCard: context.currentCard },
@@ -565,7 +748,7 @@ export class ModelRequestClient implements MeetingModelAdapter {
             {
               role: 'system',
               content:
-                'Return only a JSON object with one non-empty string field named answer. Treat image text as screenshot content; do not label it as a meeting quote.',
+                'Return only a JSON object with non-empty focus, naturalSupplement, and speakableExpression strings plus a sourceIds array. Treat image text as screenshot content; do not label it as a meeting quote. Cite only supplied meeting-context sourceIds.',
             },
             { role: 'user', content: userContent },
           ],
@@ -573,15 +756,15 @@ export class ModelRequestClient implements MeetingModelAdapter {
         },
         lease,
       );
-      const answer = parseHelpAnswer(completion.content);
-      if (!answer) this.fail('provider_protocol', service, operation);
+      const draft = parseHelpDraft(completion.content ?? '', helpSourceIds(context));
+      if (!draft) this.fail('provider_protocol', service, operation);
       this.assertPublishable(operation);
       const result: HelpResult = {
         requestId: operation.requestId,
         operationId: operation.operationId,
         leaseId: lease.leaseId,
         createdAt,
-        answer,
+        draft,
         ...(completion.usage
           ? {
               usage: {
@@ -614,8 +797,8 @@ export class ModelRequestClient implements MeetingModelAdapter {
     const timeout = new Promise<never>((_resolve, reject) => {
       timer = this.setTimeout(() => {
         timedOut = true;
-        controller.abort();
         reject(new ModelRequestError('request_timeout'));
+        controller.abort();
       }, timeoutMs);
     });
     operation.requestSent = true;
@@ -657,6 +840,8 @@ export class ModelRequestClient implements MeetingModelAdapter {
             // Accounting delivery belongs to the caller's outbox boundary.
           }
         }
+        if (!completion.content)
+          this.fail('provider_protocol', service, operation, response.status);
         return completion;
       })();
       return await Promise.race([request, timeout]);
@@ -674,51 +859,146 @@ export class ModelRequestClient implements MeetingModelAdapter {
     service: ProviderService,
   ): Promise<ProviderLease> {
     this.assertPublishable(operation);
+    const key = JSON.stringify([operation.sessionId, service]);
+    const cached = this.leaseCache.get(key);
+    if (cached) {
+      if (isUsableLease(cached, service, this.now())) {
+        this.validateLease(cached, service, operation);
+        return cached;
+      }
+      this.forgetLease(key);
+    }
     const controller = new AbortController();
     operation.leaseController = controller;
-    let timedOut = false;
-    let timer: unknown;
+    let flight = this.leaseFlights.get(key);
+    if (!flight) flight = this.createLeaseFlight(key, operation.sessionId, service);
+    flight.waiters.add(operation);
+    operation.leaseFlightKey = key;
     const aborted = new Promise<never>((_resolve, reject) => {
       controller.signal.addEventListener(
         'abort',
-        () =>
-          reject(
-            new ModelRequestError(operation.cancelled ? 'request_cancelled' : 'request_timeout'),
-          ),
+        () => reject(new ModelRequestError('request_cancelled')),
         { once: true },
       );
     });
+    try {
+      const lease = await Promise.race([flight.promise, aborted]);
+      this.assertPublishable(operation);
+      this.validateLease(lease, service, operation);
+      return lease;
+    } catch (error) {
+      if (error instanceof ModelRequestError && error.code === 'request_timeout') {
+        return this.fail('request_timeout', service, operation);
+      }
+      if (error instanceof ModelRequestError) throw error;
+      if (operation.cancelled || this.disposed) throw new ModelRequestError('request_cancelled');
+      return this.fail('lease_failed', service, operation);
+    } finally {
+      this.detachLeaseWaiter(operation);
+      operation.leaseController = undefined;
+    }
+  }
+
+  private createLeaseFlight(key: string, sessionId: string, service: ProviderService): LeaseFlight {
+    const controller = new AbortController();
+    const flight: LeaseFlight = {
+      key,
+      controller,
+      waiters: new Set(),
+      promise: Promise.resolve(undefined as unknown as ProviderLease),
+      timer: undefined,
+      active: true,
+    };
     const timeout = new Promise<never>((_resolve, reject) => {
-      timer = this.setTimeout(() => {
-        timedOut = true;
-        controller.abort();
+      flight.timer = this.setTimeout(() => {
         reject(new ModelRequestError('request_timeout'));
+        controller.abort();
       }, this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     });
-    try {
-      const acquisition = this.config.leases.acquire(
+    const aborted = new Promise<never>((_resolve, reject) => {
+      controller.signal.addEventListener(
+        'abort',
+        () => reject(new ModelRequestError('request_cancelled')),
+        { once: true },
+      );
+    });
+    const acquisition = Promise.resolve().then(() =>
+      this.config.leases.acquire(
         {
           leaseRequestId: this.idFactory(),
-          sessionId: operation.sessionId,
+          sessionId,
           service,
           clientVersion: this.config.clientVersion,
         },
         controller.signal,
-      );
-      const lease = await Promise.race([acquisition, timeout, aborted]);
-      if (timedOut) this.fail('request_timeout', service, operation);
-      this.assertPublishable(operation);
-      this.validateLease(lease, service, operation);
-      operation.leaseController = undefined;
-      return lease;
-    } catch (error) {
-      if (error instanceof ModelRequestError) throw error;
-      if (operation.cancelled || this.disposed) throw new ModelRequestError('request_cancelled');
-      if (timedOut) return this.fail('request_timeout', service, operation);
-      return this.fail('lease_failed', service, operation);
-    } finally {
-      if (timer !== undefined) this.clearTimeout(timer);
-      operation.leaseController = undefined;
+      ),
+    );
+    flight.promise = Promise.race([acquisition, timeout, aborted])
+      .then((lease) => {
+        if (
+          flight.active &&
+          this.leaseFlights.get(key) === flight &&
+          isUsableLease(lease, service, this.now())
+        ) {
+          this.cacheLease(key, lease);
+        }
+        return lease;
+      })
+      .finally(() => {
+        flight.active = false;
+        this.clearTimeout(flight.timer);
+        if (this.leaseFlights.get(key) === flight) this.leaseFlights.delete(key);
+      });
+    this.leaseFlights.set(key, flight);
+    void flight.promise.catch(() => undefined);
+    return flight;
+  }
+
+  private detachLeaseWaiter(operation: Operation): void {
+    const key = operation.leaseFlightKey;
+    if (!key) return;
+    operation.leaseFlightKey = undefined;
+    const flight = this.leaseFlights.get(key);
+    if (!flight) return;
+    flight.waiters.delete(operation);
+    if (flight.waiters.size === 0 && flight.active) {
+      flight.active = false;
+      this.leaseFlights.delete(key);
+      this.clearTimeout(flight.timer);
+      flight.controller.abort();
+    }
+  }
+
+  private cacheLease(key: string, lease: ProviderLease): void {
+    this.forgetLease(key);
+    this.leaseCache.set(key, lease);
+    const expiresAt = Date.parse(lease.expiresAt);
+    const timer = this.setTimeout(
+      () => {
+        if (this.leaseExpiryTimers.get(key) !== timer) return;
+        if (this.leaseCache.get(key) === lease) this.leaseCache.delete(key);
+        this.leaseExpiryTimers.delete(key);
+      },
+      Math.max(0, expiresAt - this.now()),
+    );
+    this.leaseExpiryTimers.set(key, timer);
+  }
+
+  private forgetLease(key: string): void {
+    this.leaseCache.delete(key);
+    const timer = this.leaseExpiryTimers.get(key);
+    if (timer !== undefined) this.clearTimeout(timer);
+    this.leaseExpiryTimers.delete(key);
+  }
+
+  private forgetSessionLeases(sessionId: string): void {
+    for (const key of this.leaseCache.keys()) {
+      try {
+        const cachedSessionId = (JSON.parse(key) as unknown[])[0];
+        if (cachedSessionId === sessionId) this.forgetLease(key);
+      } catch {
+        // Only keys created by this client are stored here.
+      }
     }
   }
 
@@ -727,14 +1007,7 @@ export class ModelRequestClient implements MeetingModelAdapter {
     service: ProviderService,
     operation: Operation,
   ): void {
-    const expiry = Date.parse(lease.expiresAt);
-    if (
-      lease.service !== service ||
-      !lease.leaseId.trim() ||
-      !lease.credential.trim() ||
-      !Number.isFinite(expiry) ||
-      expiry <= this.now()
-    ) {
+    if (!isUsableLease(lease, service, this.now())) {
       this.fail('lease_invalid', service, operation);
     }
   }
@@ -742,14 +1015,25 @@ export class ModelRequestClient implements MeetingModelAdapter {
   private validateScreenshot(screenshot: Screenshot): void {
     if (
       screenshot.bytes.byteLength === 0 ||
-      screenshot.bytes.byteLength > this.config.maxImageBytes ||
+      screenshot.bytes.byteLength > this.config.maxImageBytes
+    ) {
+      this.diagnose({ code: 'image_limit_exceeded', service: 'vision' });
+      throw new ModelRequestError('image_limit_exceeded');
+    }
+    const dimensions = inspectImage(
+      screenshot.bytes,
+      screenshot.mediaType,
+      this.config.maxImageWidth,
+      this.config.maxImageHeight,
+    );
+    if (
       !Number.isSafeInteger(screenshot.width) ||
       !Number.isSafeInteger(screenshot.height) ||
-      screenshot.width < 1 ||
-      screenshot.height < 1 ||
-      screenshot.width > this.config.maxImageWidth ||
-      screenshot.height > this.config.maxImageHeight ||
-      !hasExpectedImageSignature(screenshot)
+      !dimensions ||
+      screenshot.width !== dimensions.width ||
+      screenshot.height !== dimensions.height ||
+      dimensions.width > this.config.maxImageWidth ||
+      dimensions.height > this.config.maxImageHeight
     ) {
       this.diagnose({ code: 'image_limit_exceeded', service: 'vision' });
       throw new ModelRequestError('image_limit_exceeded');
@@ -802,22 +1086,348 @@ export class ModelRequestClient implements MeetingModelAdapter {
   }
 }
 
-function hasExpectedImageSignature(screenshot: Screenshot): boolean {
-  if (screenshot.mediaType === 'image/png') {
-    const signature = [137, 80, 78, 71, 13, 10, 26, 10];
-    return signature.every((byte, index) => screenshot.bytes[index] === byte);
-  }
+function isUsableLease(
+  lease: unknown,
+  service: ProviderService,
+  now: number,
+): lease is ProviderLease {
+  if (!isRecord(lease)) return false;
+  const expiry = typeof lease.expiresAt === 'string' ? Date.parse(lease.expiresAt) : Number.NaN;
   return (
-    screenshot.bytes[0] === 0xff && screenshot.bytes[1] === 0xd8 && screenshot.bytes[2] === 0xff
+    lease.service === service &&
+    typeof lease.leaseId === 'string' &&
+    lease.leaseId.trim().length > 0 &&
+    typeof lease.credential === 'string' &&
+    lease.credential.trim().length > 0 &&
+    Number.isFinite(expiry) &&
+    expiry > now
   );
 }
 
-function validHelpContext(context: HelpContext): boolean {
+function inspectImage(
+  bytes: Uint8Array,
+  mediaType: Screenshot['mediaType'],
+  maxWidth: number,
+  maxHeight: number,
+): { readonly width: number; readonly height: number } | undefined {
+  return mediaType === 'image/png' ? inspectPng(bytes, maxWidth, maxHeight) : inspectJpeg(bytes);
+}
+
+function inspectPng(
+  bytes: Uint8Array,
+  maxWidth: number,
+  maxHeight: number,
+): { readonly width: number; readonly height: number } | undefined {
+  const signature = [137, 80, 78, 71, 13, 10, 26, 10];
+  if (bytes.length < 8 || !signature.every((byte, index) => bytes[index] === byte))
+    return undefined;
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = -1;
+  let interlace = -1;
+  let sawHeader = false;
+  let sawData = false;
+  let idatEnded = false;
+  const idatParts: Uint8Array[] = [];
+  while (offset < bytes.length) {
+    if (offset + 12 > bytes.length) return undefined;
+    const chunkLength = readUint32BE(bytes, offset);
+    const chunkTypeOffset = offset + 4;
+    const dataOffset = offset + 8;
+    const crcOffset = dataOffset + chunkLength;
+    if (!Number.isSafeInteger(chunkLength) || crcOffset + 4 > bytes.length) return undefined;
+    const type = String.fromCharCode(
+      bytes[chunkTypeOffset] ?? 0,
+      bytes[chunkTypeOffset + 1] ?? 0,
+      bytes[chunkTypeOffset + 2] ?? 0,
+      bytes[chunkTypeOffset + 3] ?? 0,
+    );
+    if (readUint32BE(bytes, crcOffset) !== pngCrc32(bytes, chunkTypeOffset, crcOffset))
+      return undefined;
+    if (!sawHeader) {
+      if (type !== 'IHDR' || chunkLength !== 13) return undefined;
+      width = readUint32BE(bytes, dataOffset);
+      height = readUint32BE(bytes, dataOffset + 4);
+      bitDepth = bytes[dataOffset + 8] ?? 0;
+      colorType = bytes[dataOffset + 9] ?? -1;
+      interlace = bytes[dataOffset + 12] ?? -1;
+      if (
+        width < 1 ||
+        height < 1 ||
+        width > maxWidth ||
+        height > maxHeight ||
+        (bytes[dataOffset + 10] ?? 1) !== 0 ||
+        (bytes[dataOffset + 11] ?? 1) !== 0 ||
+        !validPngBitDepth(colorType, bitDepth) ||
+        (interlace !== 0 && interlace !== 1)
+      )
+        return undefined;
+      sawHeader = true;
+    } else if (type === 'IHDR') {
+      return undefined;
+    }
+    if (type === 'IDAT') {
+      if (!sawHeader || idatEnded) return undefined;
+      sawData = true;
+      idatParts.push(bytes.slice(dataOffset, crcOffset));
+    } else if (sawData && type !== 'IEND') {
+      idatEnded = true;
+    }
+    offset = crcOffset + 4;
+    if (type === 'IEND') {
+      if (chunkLength !== 0 || !sawData || offset !== bytes.length) return undefined;
+      return pngImageDataIsComplete(idatParts, width, height, bitDepth, colorType, interlace)
+        ? { width, height }
+        : undefined;
+    }
+  }
+  return undefined;
+}
+
+function validPngBitDepth(colorType: number, bitDepth: number): boolean {
+  switch (colorType) {
+    case 0:
+      return [1, 2, 4, 8, 16].includes(bitDepth);
+    case 2:
+      return bitDepth === 8 || bitDepth === 16;
+    case 3:
+      return [1, 2, 4, 8].includes(bitDepth);
+    case 4:
+    case 6:
+      return bitDepth === 8 || bitDepth === 16;
+    default:
+      return false;
+  }
+}
+
+function pngImageDataIsComplete(
+  idatParts: readonly Uint8Array[],
+  width: number,
+  height: number,
+  bitDepth: number,
+  colorType: number,
+  interlace: number,
+): boolean {
+  const channelsByType: Readonly<Record<number, number>> = {
+    0: 1,
+    2: 3,
+    3: 1,
+    4: 2,
+    6: 4,
+  };
+  const channels = channelsByType[colorType];
+  if (channels === undefined || width < 1 || height < 1 || bitDepth < 1) return false;
+  const passes =
+    interlace === 0
+      ? [{ startX: 0, startY: 0, stepX: 1, stepY: 1 }]
+      : [
+          { startX: 0, startY: 0, stepX: 8, stepY: 8 },
+          { startX: 4, startY: 0, stepX: 8, stepY: 8 },
+          { startX: 0, startY: 4, stepX: 4, stepY: 8 },
+          { startX: 2, startY: 0, stepX: 4, stepY: 4 },
+          { startX: 0, startY: 2, stepX: 2, stepY: 4 },
+          { startX: 1, startY: 0, stepX: 2, stepY: 2 },
+          { startX: 0, startY: 1, stepX: 1, stepY: 2 },
+        ];
+  const rowSizes: number[] = [];
+  const rowCounts: number[] = [];
+  let expectedLength = 0;
+  for (const pass of passes) {
+    const passWidth = Math.ceil(Math.max(0, width - pass.startX) / pass.stepX);
+    const passHeight = Math.ceil(Math.max(0, height - pass.startY) / pass.stepY);
+    if (passWidth === 0 || passHeight === 0) continue;
+    const rowSize = Math.ceil((passWidth * channels * bitDepth) / 8);
+    expectedLength += (rowSize + 1) * passHeight;
+    rowSizes.push(rowSize);
+    rowCounts.push(passHeight);
+  }
+  if (!Number.isSafeInteger(expectedLength) || expectedLength < 1) return false;
+  const compressedLength = idatParts.reduce((total, part) => total + part.byteLength, 0);
+  if (!Number.isSafeInteger(compressedLength) || compressedLength < 6) return false;
+  const compressed = new Uint8Array(compressedLength);
+  let compressedOffset = 0;
+  for (const part of idatParts) {
+    compressed.set(part, compressedOffset);
+    compressedOffset += part.byteLength;
+  }
+  try {
+    const output = inflateSync(compressed, { maxOutputLength: expectedLength });
+    if (output.byteLength !== expectedLength) return false;
+    let outputOffset = 0;
+    for (let pass = 0; pass < rowSizes.length; pass += 1) {
+      const rowSize = rowSizes[pass] ?? 0;
+      const rowCount = rowCounts[pass] ?? 0;
+      for (let row = 0; row < rowCount; row += 1) {
+        const filter = output[outputOffset];
+        if (filter === undefined || filter > 4) return false;
+        outputOffset += rowSize + 1;
+      }
+    }
+    return outputOffset === output.byteLength;
+  } catch {
+    return false;
+  }
+}
+
+function inspectJpeg(
+  bytes: Uint8Array,
+): { readonly width: number; readonly height: number } | undefined {
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return undefined;
+  let offset = 2;
+  let width = 0;
+  let height = 0;
+  let sawScan = false;
+  while (offset < bytes.length) {
+    if (bytes[offset] !== 0xff) return undefined;
+    while (bytes[offset] === 0xff) offset += 1;
+    const marker = bytes[offset];
+    if (marker === undefined) return undefined;
+    offset += 1;
+    if (marker === 0xd9) {
+      return width > 0 && height > 0 && sawScan && offset === bytes.length
+        ? { width, height }
+        : undefined;
+    }
+    if (marker === 0xd8 || marker === 0x00) return undefined;
+    if (marker >= 0xd0 && marker <= 0xd7) continue;
+    if (offset + 2 > bytes.length) return undefined;
+    const segmentLength = readUint16BE(bytes, offset);
+    if (segmentLength < 2 || offset + segmentLength > bytes.length) return undefined;
+    const segmentEnd = offset + segmentLength;
+    if (isJpegStartOfFrame(marker)) {
+      if (segmentLength < 11 || width !== 0 || height !== 0) return undefined;
+      const precision = bytes[offset + 2] ?? 0;
+      const componentCount = bytes[offset + 7] ?? 0;
+      if ((precision !== 8 && precision !== 12) || componentCount < 1) return undefined;
+      if (segmentLength !== 8 + 3 * componentCount) return undefined;
+      height = readUint16BE(bytes, offset + 3);
+      width = readUint16BE(bytes, offset + 5);
+      if (width < 1 || height < 1) return undefined;
+    }
+    if (marker === 0xda) {
+      if (width === 0 || height === 0) return undefined;
+      const scanComponents = bytes[offset + 2] ?? 0;
+      if (scanComponents < 1 || segmentLength !== 6 + 2 * scanComponents) return undefined;
+      sawScan = true;
+      offset = segmentEnd;
+      let foundMarker = false;
+      let entropyBytes = 0;
+      while (offset < bytes.length) {
+        if (bytes[offset] !== 0xff) {
+          entropyBytes += 1;
+          offset += 1;
+          continue;
+        }
+        const markerStart = offset;
+        offset += 1;
+        while (bytes[offset] === 0xff) offset += 1;
+        const scanMarker = bytes[offset];
+        if (scanMarker === undefined) return undefined;
+        offset += 1;
+        if (scanMarker === 0x00) {
+          entropyBytes += 1;
+          continue;
+        }
+        if (scanMarker >= 0xd0 && scanMarker <= 0xd7) continue;
+        offset = markerStart;
+        foundMarker = true;
+        break;
+      }
+      if (!foundMarker || entropyBytes === 0) return undefined;
+    } else {
+      offset = segmentEnd;
+    }
+  }
+  return undefined;
+}
+
+function isJpegStartOfFrame(marker: number): boolean {
   return (
-    IdentifierSchema.safeParse(context.sessionId).success &&
-    Number.isSafeInteger(context.sessionGeneration) &&
-    context.sessionGeneration >= 0
+    marker === 0xc0 ||
+    marker === 0xc1 ||
+    marker === 0xc2 ||
+    marker === 0xc3 ||
+    marker === 0xc5 ||
+    marker === 0xc6 ||
+    marker === 0xc7 ||
+    marker === 0xc9 ||
+    marker === 0xca ||
+    marker === 0xcb ||
+    marker === 0xcd ||
+    marker === 0xce ||
+    marker === 0xcf
   );
+}
+
+function readUint16BE(bytes: Uint8Array, offset: number): number {
+  return ((bytes[offset] ?? 0) << 8) | (bytes[offset + 1] ?? 0);
+}
+
+function readUint32BE(bytes: Uint8Array, offset: number): number {
+  return (
+    (bytes[offset] ?? 0) * 0x1000000 +
+    (bytes[offset + 1] ?? 0) * 0x10000 +
+    (bytes[offset + 2] ?? 0) * 0x100 +
+    (bytes[offset + 3] ?? 0)
+  );
+}
+
+function pngCrc32(bytes: Uint8Array, start: number, end: number): number {
+  let crc = 0xffffffff;
+  for (let index = start; index < end; index += 1) {
+    crc ^= bytes[index] ?? 0;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc >>> 1) ^ ((crc & 1) === 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function validHelpContext(context: HelpContext): boolean {
+  if (!isRecord(context)) return false;
+  if (
+    !IdentifierSchema.safeParse(context.sessionId).success ||
+    !Number.isSafeInteger(context.sessionGeneration) ||
+    context.sessionGeneration < 0 ||
+    !Array.isArray(context.evidence)
+  ) {
+    return false;
+  }
+  const evidenceIds = context.evidence.map((item) =>
+    isRecord(item) && nonBlank(item.sourceId) ? item.sourceId : undefined,
+  );
+  const currentCard = context.currentCard;
+  if (
+    !evidenceIds.every(nonBlank) ||
+    new Set(evidenceIds).size !== evidenceIds.length ||
+    (currentCard !== null &&
+      (!isRecord(currentCard) ||
+        !Array.isArray(currentCard.sourceIds) ||
+        !currentCard.sourceIds.every(nonBlank) ||
+        new Set(currentCard.sourceIds).size !== currentCard.sourceIds.length))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function helpSourceIds(context: HelpContext): string[] {
+  return [
+    ...new Set([
+      ...context.evidence.map((item) => item.sourceId),
+      ...(context.currentCard?.sourceIds ?? []),
+    ]),
+  ];
+}
+
+function cloneHelpContext(context: HelpContext): HelpContext {
+  try {
+    return structuredClone(context);
+  } catch {
+    throw new ModelRequestError('provider_protocol');
+  }
 }
 
 export function createModelRequestClient(config: ModelRequestConfig): ModelRequestClient {
