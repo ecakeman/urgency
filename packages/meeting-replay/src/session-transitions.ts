@@ -107,6 +107,17 @@ export class SessionTransitions {
         return { status: 'applied', cardChange: this.runtime.retainedCardChange() };
       case 'input.route.statusChanged':
         if (state.status === 'ended') return { status: 'ignored', reason: 'terminalSession' };
+        {
+          const currentRoute = state.inputRoutes.find(
+            (route) => route.inputRoute === event.route.inputRoute,
+          );
+          if (
+            currentRoute !== undefined &&
+            Date.parse(event.route.updatedAt) < Date.parse(currentRoute.updatedAt)
+          ) {
+            return { status: 'ignored', reason: 'staleRouteStatus' };
+          }
+        }
         state.inputRoutes = [
           ...state.inputRoutes.filter((route) => route.inputRoute !== event.route.inputRoute),
           {
