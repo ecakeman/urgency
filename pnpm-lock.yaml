@@ -30,6 +30,12 @@ importers:
         specifier: 3.2.4
         version: 3.2.4(@types/node@24.19.5)
 
+  packages/capture-transport:
+    dependencies:
+      '@urgency/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
   packages/contracts:
     dependencies:
       zod:
